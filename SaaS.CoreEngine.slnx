@@ -1,0 +1,12 @@
+<Solution>
+  <Folder Name="/src/">
+    <Project Path="src/BuildingBlocks/BuildingBlocks.MultiTenancy/BuildingBlocks.MultiTenancy.csproj" />
+    <Project Path="src/Services/Catalog.Admin/Catalog.Admin.csproj" />
+    <Project Path="src/Services/SaaS.CoreEngine.Api/SaaS.CoreEngine.Api.csproj" />
+    <Project Path="src/Tools/Tools.DbMigrator/Tools.DbMigrator.csproj" />
+  </Folder>
+  <Folder Name="/tests/">
+    <Project Path="tests/BuildingBlocks.MultiTenancy.UnitTests/BuildingBlocks.MultiTenancy.UnitTests.csproj" />
+    <Project Path="tests/SaaS.CoreEngine.IntegrationTests/SaaS.CoreEngine.IntegrationTests.csproj" />
+  </Folder>
+</Solution>

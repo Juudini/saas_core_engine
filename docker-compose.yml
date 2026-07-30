@@ -1,0 +1,82 @@
+name: saas-core-engine
+
+services:
+  postgres-central:
+    image: postgres:18-alpine
+    container_name: saas-postgres-central
+    restart: unless-stopped
+    environment:
+      POSTGRES_USER: ${CATALOG_DB_USER:-postgres}
+      POSTGRES_PASSWORD: ${CATALOG_DB_PASSWORD:-postgres}
+      POSTGRES_DB: saas_catalog
+    ports:
+      - "${CATALOG_DB_PORT:-5433}:5432"
+    volumes:
+      - postgres-central-data:/var/lib/postgresql
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U ${CATALOG_DB_USER:-postgres} -d saas_catalog"]
+      interval: 5s
+      timeout: 5s
+      retries: 10
+
+  postgres-tenants:
+    image: postgres:18-alpine
+    container_name: saas-postgres-tenants
+    restart: unless-stopped
+    environment:
+      POSTGRES_USER: ${TENANTS_DB_USER:-postgres}
+      POSTGRES_PASSWORD: ${TENANTS_DB_PASSWORD:-postgres}
+      # POSTGRES_DB intentionally omitted - the init script below creates one
+      # physical database per tenant (tenant_acme, tenant_globex) instead of a
+      # single default database, matching the Database-per-Tenant model.
+    ports:
+      - "${TENANTS_DB_PORT:-5434}:5432"
+    volumes:
+      - postgres-tenants-data:/var/lib/postgresql
+      - ./docker/postgres-tenants/init:/docker-entrypoint-initdb.d:ro
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U ${TENANTS_DB_USER:-postgres}"]
+      interval: 5s
+      timeout: 5s
+      retries: 10
+
+  redis:
+    image: redis:8-alpine
+    container_name: saas-redis
+    restart: unless-stopped
+    ports:
+      - "${REDIS_PORT:-6379}:6379"
+    healthcheck:
+      test: ["CMD", "redis-cli", "ping"]
+      interval: 5s
+      timeout: 5s
+      retries: 10
+
+  api:
+    build:
+      context: .
+      dockerfile: src/Services/SaaS.CoreEngine.Api/Dockerfile
+    container_name: saas-api
+    restart: unless-stopped
+    depends_on:
+      postgres-central:
+        condition: service_healthy
+      postgres-tenants:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
+    ports:
+      - "${API_PORT:-8080}:8080"
+    environment:
+      ASPNETCORE_ENVIRONMENT: ${ASPNETCORE_ENVIRONMENT:-Development}
+      ASPNETCORE_HTTP_PORTS: "8080"
+      ConnectionStrings__Catalog: "Host=postgres-central;Port=5432;Database=saas_catalog;Username=${CATALOG_DB_USER:-postgres};Password=${CATALOG_DB_PASSWORD:-postgres}"
+      TenantCredentials__AllowedHosts__0: "postgres-tenants"
+      TenantCredentials__Credentials__tenants-cluster__Username: "${TENANTS_DB_USER:-postgres}"
+      TenantCredentials__Credentials__tenants-cluster__Password: "${TENANTS_DB_PASSWORD:-postgres}"
+      Redis__ConnectionString: "redis:6379"
+      Jwt__SigningKey: "${JWT_SIGNING_KEY:-dev-only-signing-key-not-for-production-use-minimum-32-bytes!!}"
+
+volumes:
+  postgres-central-data:
+  postgres-tenants-data:

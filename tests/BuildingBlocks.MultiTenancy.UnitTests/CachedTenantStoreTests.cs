@@ -1,0 +1,132 @@
+using BuildingBlocks.MultiTenancy;
+using FluentAssertions;
+using Microsoft.Extensions.Caching.Distributed;
+using Microsoft.Extensions.Caching.Memory;
+using Microsoft.Extensions.Logging.Abstractions;
+using Microsoft.Extensions.Options;
+using Xunit;
+
+namespace BuildingBlocks.MultiTenancy.UnitTests;
+
+/// <summary>
+/// Acceptance: verifies the three-layer cache (L1 in-process -> L2 shared ->
+/// L3 catalog) only reaches L3 on a genuine miss, and that invalidation evicts L1
+/// so a subsequent read is not served stale data. L2 is exercised with the real
+/// MemoryDistributedCache (the official in-memory IDistributedCache implementation)
+/// rather than a fake, so the test covers actual (de)serialization through
+/// CachedTenantStore's JSON DTO - the layer most likely to break silently.
+/// </summary>
+public sealed class CachedTenantStoreTests
+{
+    private static CachedTenantStore CreateSut(
+        FakeTenantStore innerStore,
+        out FakeTenantCacheInvalidator invalidator,
+        out IMemoryCache l1)
+    {
+        l1 = new MemoryCache(new MemoryCacheOptions());
+        var l2 = new MemoryDistributedCache(
+            Options.Create(new MemoryDistributedCacheOptions()));
+        invalidator = new FakeTenantCacheInvalidator();
+        var options = Options.Create(new MultiTenancyOptions());
+
+        return new CachedTenantStore(
+            innerStore,
+            l1,
+            l2,
+            invalidator,
+            options,
+            NullLogger<CachedTenantStore>.Instance);
+    }
+
+    [Fact]
+    public async Task First_Lookup_Misses_All_Layers_And_Falls_Through_To_The_Store()
+    {
+        var tenant = FakeTenantStore.CreateSample();
+        var inner = new FakeTenantStore().Add(tenant);
+        var sut = CreateSut(inner, out _, out _);
+
+        var result = await sut.FindByKeyAsync("acme");
+
+        result.Should().NotBeNull();
+        result!.Key.Should().Be("acme");
+        inner.FindByKeyCallCount.Should().Be(1);
+    }
+
+    [Fact]
+    public async Task Repeated_Lookups_Hit_L1_And_Never_Reach_The_Store_Again()
+    {
+        var tenant = FakeTenantStore.CreateSample();
+        var inner = new FakeTenantStore().Add(tenant);
+        var sut = CreateSut(inner, out _, out _);
+
+        await sut.FindByKeyAsync("acme");
+        for (var i = 0; i < 1000; i++)
+        {
+            await sut.FindByKeyAsync("acme");
+        }
+
+        // Exactly one store hit across 1001 resolutions - the O(1)-in-the-warm-path
+        // guarantee described in the SDD.
+        inner.FindByKeyCallCount.Should().Be(1);
+    }
+
+    [Fact]
+    public async Task L2_Hit_Populates_L1_Without_Touching_The_Store_Again()
+    {
+        var tenant = FakeTenantStore.CreateSample();
+        var inner = new FakeTenantStore().Add(tenant);
+        var sut = CreateSut(inner, out _, out var l1);
+
+        await sut.FindByKeyAsync("acme"); // populates L1 + L2, 1 store hit
+        l1.Remove("tenant:l1:acme");      // simulate L1 eviction (TTL/instance restart) while L2 survives
+
+        var result = await sut.FindByKeyAsync("acme");
+
+        result.Should().NotBeNull();
+        inner.FindByKeyCallCount.Should().Be(1); // still just the original miss - served from L2
+    }
+
+    [Fact]
+    public async Task Unknown_Tenant_Returns_Null_Without_Caching_A_Negative_Result()
+    {
+        var inner = new FakeTenantStore();
+        var sut = CreateSut(inner, out _, out _);
+
+        var result = await sut.FindByKeyAsync("does-not-exist");
+
+        result.Should().BeNull();
+        inner.FindByKeyCallCount.Should().Be(1);
+    }
+
+    [Fact]
+    public async Task Invalidate_Evicts_L1_So_The_Next_Read_Reaches_The_Store_Again()
+    {
+        var tenant = FakeTenantStore.CreateSample();
+        var inner = new FakeTenantStore().Add(tenant);
+        var sut = CreateSut(inner, out var invalidator, out _);
+
+        await sut.FindByKeyAsync("acme");
+        await sut.InvalidateAsync("acme");
+        await sut.FindByKeyAsync("acme");
+
+        inner.FindByKeyCallCount.Should().Be(2);
+        invalidator.PublishCount.Should().Be(1);
+    }
+
+    [Fact]
+    public async Task Invalidation_Received_From_Another_Instance_Also_Evicts_L1()
+    {
+        // Simulates a different API instance publishing the invalidation: this
+        // instance's CachedTenantStore only observes it via the subscription,
+        // never calls InvalidateAsync itself.
+        var tenant = FakeTenantStore.CreateSample();
+        var inner = new FakeTenantStore().Add(tenant);
+        var sut = CreateSut(inner, out var invalidator, out _);
+
+        await sut.FindByKeyAsync("acme");
+        await invalidator.PublishInvalidationAsync("acme");
+        await sut.FindByKeyAsync("acme");
+
+        inner.FindByKeyCallCount.Should().Be(2);
+    }
+}

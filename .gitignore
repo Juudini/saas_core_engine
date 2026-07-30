@@ -1,0 +1,45 @@
+## Build artifacts
+bin/
+obj/
+out/
+publish/
+artifacts/
+*.dll
+*.pdb
+
+## Visual Studio / Rider / VS Code
+.vs/
+.idea/
+.vscode/
+*.user
+*.suo
+*.userosscache
+*.sln.docstates
+
+## NuGet
+*.nupkg
+**/[Pp]ackages/*
+!**/[Pp]ackages/build/
+
+## Test results
+[Tt]est[Rr]esult*/
+*.trx
+*.coverage
+*.coveragexml
+
+## Local environment overrides (copy from .env.example)
+.env
+*.env.local
+
+## Secrets / credentials - never commit real values
+*.pfx
+*.p12
+appsettings.*.local.json
+secrets.json
+
+## Graphify knowledge graph output (regenerable, not source)
+graphify-out/
+
+## OS
+.DS_Store
+Thumbs.db

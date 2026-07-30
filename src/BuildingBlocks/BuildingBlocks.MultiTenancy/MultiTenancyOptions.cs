@@ -1,0 +1,46 @@
+namespace BuildingBlocks.MultiTenancy;
+
+/// <summary>
+/// Configuration for tenant resolution, caching, and connection pooling. Bound
+/// from the "MultiTenancy" configuration section.
+/// </summary>
+public sealed class MultiTenancyOptions
+{
+    public const string SectionName = "MultiTenancy";
+
+    /// <summary>HTTP header carrying the tenant key, e.g. "X-Tenant-Id".</summary>
+    public string HeaderName { get; set; } = "X-Tenant-Id";
+
+    /// <summary>When true, also attempts to resolve the tenant key from the request subdomain.</summary>
+    public bool EnableSubdomainResolution { get; set; }
+
+    /// <summary>Base domain used to strip the subdomain, e.g. "saas.com" for "acme.saas.com".</summary>
+    public string? BaseDomain { get; set; }
+
+    /// <summary>Request paths exempt from tenant resolution (health checks, OpenAPI, dev token issuance).</summary>
+    public string[] ExemptPaths { get; set; } = ["/health", "/openapi", "/api/dev/token"];
+
+    /// <summary>
+    /// When true, the resolver middleware requires the JWT's tenant_id claim to match
+    /// the tenant resolved from the header/subdomain. A mismatch is rejected as 401.
+    /// See SDD section 3 for why the header alone is not sufficient authorization.
+    /// </summary>
+    public bool RequireTenantClaimMatch { get; set; } = true;
+
+    /// <summary>Claim type carrying the tenant identifier in the JWT.</summary>
+    public string TenantClaimType { get; set; } = "tenant_id";
+
+    /// <summary>
+    /// Optional claim that, when present and valid, allows a SaaS operator to act on
+    /// behalf of a tenant different from their own. Not implemented yet  -
+    /// reserved here so the option shape does not need to change later.
+    /// </summary>
+    public string OperatorClaimType { get; set; } = "saas_operator";
+
+    public TimeSpan L1Ttl { get; set; } = TimeSpan.FromSeconds(60);
+
+    public TimeSpan L2Ttl { get; set; } = TimeSpan.FromMinutes(5);
+
+    /// <summary>Upper bound on pooled connections per tenant - the bulkhead described in SDD section 6.</summary>
+    public int MaxPoolSizePerTenant { get; set; } = 20;
+}

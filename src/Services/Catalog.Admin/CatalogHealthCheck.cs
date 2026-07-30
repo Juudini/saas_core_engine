@@ -1,0 +1,34 @@
+using Microsoft.Extensions.Diagnostics.HealthChecks;
+
+namespace Catalog.Admin;
+
+/// <summary>
+/// Readiness check for the central catalog database. Part of /health/ready -
+/// if the catalog is unreachable, the whole service cannot resolve any tenant,
+/// so it is correct for this to affect readiness (unlike individual tenant
+/// databases, which must never gate readiness - see SDD section 6).
+/// </summary>
+public sealed class CatalogHealthCheck : IHealthCheck
+{
+    private readonly Infrastructure.CatalogDbContext _db;
+
+    public CatalogHealthCheck(Infrastructure.CatalogDbContext db)
+    {
+        _db = db;
+    }
+
+    public async Task<HealthCheckResult> CheckHealthAsync(HealthCheckContext context, CancellationToken cancellationToken = default)
+    {
+        try
+        {
+            var canConnect = await _db.Database.CanConnectAsync(cancellationToken);
+            return canConnect
+                ? HealthCheckResult.Healthy("Catalog database is reachable.")
+                : HealthCheckResult.Unhealthy("Catalog database did not respond to a connectivity check.");
+        }
+        catch (Exception ex)
+        {
+            return HealthCheckResult.Unhealthy("Catalog database is unreachable.", ex);
+        }
+    }
+}

@@ -1,0 +1,48 @@
+using Npgsql;
+
+namespace BuildingBlocks.MultiTenancy;
+
+/// <summary>
+/// Assembles a tenant's connection string from configuration/secrets, keyed by
+/// TenantDatabaseDescriptor.CredentialRef. Deliberately the only place credentials
+/// are combined with host/port/database - the catalog never stores a full
+/// connection string (see SDD section 4-C), so a compromised catalog row cannot
+/// smuggle in connection-string injection (arbitrary Options=, a different Host,
+/// etc.) because Host/Database here are validated against an allowlist before
+/// NpgsqlConnectionStringBuilder ever sees them.
+/// </summary>
+public interface ITenantCredentialProvider
+{
+    NpgsqlConnectionStringBuilder Build(TenantDatabaseDescriptor descriptor);
+}
+
+/// <summary>
+/// Configuration for resolving tenant database credentials. Bound from the
+/// "TenantCredentials" configuration section.
+/// </summary>
+public sealed class TenantCredentialOptions
+{
+    public const string SectionName = "TenantCredentials";
+
+    /// <summary>
+    /// Maps a CredentialRef (e.g. "tenants-cluster") to the username/password pair
+    /// to use when connecting. In production this section should be populated from
+    /// a secret store (user secrets, environment variables, Key Vault, ...), never
+    /// committed to source control.
+    /// </summary>
+    public Dictionary<string, CredentialEntry> Credentials { get; set; } = new();
+
+    /// <summary>
+    /// Hosts a tenant's TenantDatabaseDescriptor.Host is allowed to specify. Any
+    /// value not in this list is rejected before a connection string is built,
+    /// closing off a catalog row pointing at an unexpected host.
+    /// </summary>
+    public string[] AllowedHosts { get; set; } = ["localhost"];
+
+    public sealed class CredentialEntry
+    {
+        public required string Username { get; set; }
+
+        public required string Password { get; set; }
+    }
+}

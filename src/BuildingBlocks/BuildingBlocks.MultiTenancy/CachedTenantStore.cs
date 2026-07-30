@@ -1,0 +1,212 @@
+using System.Text.Json;
+using System.Text.Json.Serialization;
+using Microsoft.Extensions.Caching.Distributed;
+using Microsoft.Extensions.Caching.Memory;
+using Microsoft.Extensions.Logging;
+using Microsoft.Extensions.Options;
+
+namespace BuildingBlocks.MultiTenancy;
+
+/// <summary>
+/// Three-layer cache in front of the catalog: L1 in-process IMemoryCache (fastest,
+/// per-instance), L2 Redis IDistributedCache (shared across instances, survives
+/// instance restarts), L3 the underlying ITenantStore (source of truth). A lookup
+/// only reaches L3 on a full cache miss across the fleet, keeping tenant resolution
+/// at O(1) under normal operation - see SDD section 6 ("Rendimiento") and the HTTP
+/// flow diagram in the SDD.
+///
+/// Invalidation: on PublishInvalidationAsync (called after a catalog write), every
+/// instance evicts its own L1 entry and removes the shared L2 entry, so the next
+/// request repopulates from L3 with fresh data. A short L2/L1 TTL acts as a safety
+/// net independent of invalidation delivery.
+/// </summary>
+public sealed class CachedTenantStore : ITenantStore, IDisposable
+{
+    private static readonly JsonSerializerOptions SerializerOptions = new()
+    {
+        DefaultIgnoreCondition = JsonIgnoreCondition.WhenWritingNull,
+    };
+
+    private readonly ITenantStore _inner;
+    private readonly IMemoryCache _l1;
+    private readonly IDistributedCache _l2;
+    private readonly ITenantCacheInvalidator _invalidator;
+    private readonly ILogger<CachedTenantStore> _logger;
+    private readonly MultiTenancyOptions _options;
+
+    public CachedTenantStore(
+        ITenantStore inner,
+        IMemoryCache l1Cache,
+        IDistributedCache l2Cache,
+        ITenantCacheInvalidator invalidator,
+        IOptions<MultiTenancyOptions> options,
+        ILogger<CachedTenantStore> logger)
+    {
+        _inner = inner;
+        _l1 = l1Cache;
+        _l2 = l2Cache;
+        _invalidator = invalidator;
+        _logger = logger;
+        _options = options.Value;
+
+        _invalidator.Subscribe(OnInvalidatedAsync);
+    }
+
+    public async Task<TenantInfo?> FindByKeyAsync(string key, CancellationToken cancellationToken = default)
+    {
+        var normalizedKey = key.Trim().ToLowerInvariant();
+        var l1CacheKey = L1Key(normalizedKey);
+
+        if (_l1.TryGetValue(l1CacheKey, out TenantInfo? l1Hit))
+        {
+            return l1Hit;
+        }
+
+        var l2Bytes = await _l2.GetAsync(L2Key(normalizedKey), cancellationToken);
+        if (l2Bytes is not null)
+        {
+            var fromL2 = Deserialize(l2Bytes);
+            if (fromL2 is not null)
+            {
+                StoreInL1(l1CacheKey, fromL2);
+                return fromL2;
+            }
+        }
+
+        var fromStore = await _inner.FindByKeyAsync(normalizedKey, cancellationToken);
+        if (fromStore is null)
+        {
+            return null;
+        }
+
+        await StoreInL2Async(normalizedKey, fromStore, cancellationToken);
+        StoreInL1(l1CacheKey, fromStore);
+        return fromStore;
+    }
+
+    public Task<IReadOnlyList<TenantInfo>> ListAsync(TenantStatus? status = null, CancellationToken cancellationToken = default)
+        // Listing bypasses the cache: it is an administrative operation, not a
+        // per-request hot path, so consistency matters more than latency here.
+        => _inner.ListAsync(status, cancellationToken);
+
+    /// <summary>Call after any catalog write that changes a tenant's data.</summary>
+    public async Task InvalidateAsync(string tenantKey, CancellationToken cancellationToken = default)
+    {
+        var normalizedKey = tenantKey.Trim().ToLowerInvariant();
+        await EvictLocalAsync(normalizedKey, cancellationToken);
+        await _invalidator.PublishInvalidationAsync(normalizedKey, cancellationToken);
+    }
+
+    private async Task OnInvalidatedAsync(string tenantKey)
+    {
+        try
+        {
+            await EvictLocalAsync(tenantKey, CancellationToken.None);
+        }
+        catch (Exception ex)
+        {
+            _logger.LogWarning(ex, "Failed to evict local cache for tenant '{TenantKey}' after invalidation.", tenantKey);
+        }
+    }
+
+    private async Task EvictLocalAsync(string normalizedKey, CancellationToken cancellationToken)
+    {
+        _l1.Remove(L1Key(normalizedKey));
+        await _l2.RemoveAsync(L2Key(normalizedKey), cancellationToken);
+    }
+
+    private void StoreInL1(string l1CacheKey, TenantInfo tenant)
+        => _l1.Set(l1CacheKey, tenant, _options.L1Ttl);
+
+    private async Task StoreInL2Async(string normalizedKey, TenantInfo tenant, CancellationToken cancellationToken)
+    {
+        var bytes = Serialize(tenant);
+        await _l2.SetAsync(
+            L2Key(normalizedKey),
+            bytes,
+            new DistributedCacheEntryOptions { AbsoluteExpirationRelativeToNow = _options.L2Ttl },
+            cancellationToken);
+    }
+
+    private static string L1Key(string normalizedKey) => $"tenant:l1:{normalizedKey}";
+
+    private static string L2Key(string normalizedKey) => $"tenant:meta:{normalizedKey}";
+
+    private static byte[] Serialize(TenantInfo tenant) =>
+        JsonSerializer.SerializeToUtf8Bytes(TenantInfoDto.FromDomain(tenant), SerializerOptions);
+
+    private TenantInfo? Deserialize(byte[] bytes)
+    {
+        try
+        {
+            var dto = JsonSerializer.Deserialize<TenantInfoDto>(bytes, SerializerOptions);
+            return dto?.ToDomain();
+        }
+        catch (JsonException ex)
+        {
+            _logger.LogWarning(ex, "Failed to deserialize cached tenant info from L2.");
+            return null;
+        }
+    }
+
+    public void Dispose()
+    {
+        if (_invalidator is IDisposable disposable)
+        {
+            disposable.Dispose();
+        }
+    }
+
+    /// <summary>
+    /// JSON-friendly projection of TenantInfo. TenantInfo itself uses IReadOnlySet/
+    /// IReadOnlyDictionary and a wrapped TenantId, none of which round-trip cleanly
+    /// through System.Text.Json without a dedicated shape.
+    /// </summary>
+    private sealed record TenantInfoDto
+    {
+        public Guid Id { get; init; }
+        public required string Key { get; init; }
+        public required string Name { get; init; }
+        public required string PlanCode { get; init; }
+        public required string Status { get; init; }
+        public required string DbHost { get; init; }
+        public required int DbPort { get; init; }
+        public required string DbName { get; init; }
+        public required string CredentialRef { get; init; }
+        public required List<string> Features { get; init; }
+        public required Dictionary<string, int> Quotas { get; init; }
+
+        public static TenantInfoDto FromDomain(TenantInfo tenant) => new()
+        {
+            Id = tenant.Id.Value,
+            Key = tenant.Key,
+            Name = tenant.Name,
+            PlanCode = tenant.PlanCode,
+            Status = tenant.Status.ToString(),
+            DbHost = tenant.Database.Host,
+            DbPort = tenant.Database.Port,
+            DbName = tenant.Database.Database,
+            CredentialRef = tenant.Database.CredentialRef,
+            Features = tenant.Features.ToList(),
+            Quotas = tenant.Quotas.ToDictionary(kv => kv.Key, kv => kv.Value),
+        };
+
+        public TenantInfo ToDomain() => new()
+        {
+            Id = TenantId.From(Id),
+            Key = Key,
+            Name = Name,
+            PlanCode = PlanCode,
+            Status = Enum.Parse<TenantStatus>(Status),
+            Database = new TenantDatabaseDescriptor
+            {
+                Host = DbHost,
+                Port = DbPort,
+                Database = DbName,
+                CredentialRef = CredentialRef,
+            },
+            Features = Features.ToHashSet(),
+            Quotas = Quotas,
+        };
+    }
+}
