@@ -41,14 +41,21 @@ public static class ServiceCollectionExtensions
     }
 
     /// <summary>
-    /// Wraps the currently registered ITenantStore with the three-layer cache.
+    /// Wraps the currently registered ITenantStore with the three-layer cache and
+    /// starts the singleton listener that receives cross-instance invalidations.
     /// Requires an IDistributedCache and ITenantCacheInvalidator to already be
     /// registered (e.g. via AddStackExchangeRedisCache + RedisTenantCacheInvalidator).
     /// Call this after registering the underlying store.
     /// </summary>
     public static IServiceCollection AddTenantCaching(this IServiceCollection services)
     {
+        // The L1 layer hard-depends on IMemoryCache; registering it here (TryAdd
+        // semantics inside AddMemoryCache) makes the building block self-sufficient
+        // instead of relying on the host to remember it - see SDD section 9.4 for
+        // the containerized-api incident this guards against.
+        services.AddMemoryCache();
         services.Decorate<ITenantStore, CachedTenantStore>();
+        services.AddHostedService<TenantCacheInvalidationListener>();
         return services;
     }
 

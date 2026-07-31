@@ -19,8 +19,15 @@ namespace BuildingBlocks.MultiTenancy;
 /// instance evicts its own L1 entry and removes the shared L2 entry, so the next
 /// request repopulates from L3 with fresh data. A short L2/L1 TTL acts as a safety
 /// net independent of invalidation delivery.
+///
+/// Receiving invalidations published by OTHER instances is deliberately not this
+/// class's job: this store shares the lifetime of the ITenantStore it decorates
+/// (Scoped when the inner store is EF-backed), so a subscription taken here would
+/// be re-added on every request and would outlive the scope that created it.
+/// TenantCacheInvalidationListener - a singleton started with the host - owns the
+/// one process-wide subscription instead.
 /// </summary>
-public sealed class CachedTenantStore : ITenantStore, IDisposable
+public sealed class CachedTenantStore : ITenantStore
 {
     private static readonly JsonSerializerOptions SerializerOptions = new()
     {
@@ -48,8 +55,6 @@ public sealed class CachedTenantStore : ITenantStore, IDisposable
         _invalidator = invalidator;
         _logger = logger;
         _options = options.Value;
-
-        _invalidator.Subscribe(OnInvalidatedAsync);
     }
 
     public async Task<TenantInfo?> FindByKeyAsync(string key, CancellationToken cancellationToken = default)
@@ -97,18 +102,6 @@ public sealed class CachedTenantStore : ITenantStore, IDisposable
         await _invalidator.PublishInvalidationAsync(normalizedKey, cancellationToken);
     }
 
-    private async Task OnInvalidatedAsync(string tenantKey)
-    {
-        try
-        {
-            await EvictLocalAsync(tenantKey, CancellationToken.None);
-        }
-        catch (Exception ex)
-        {
-            _logger.LogWarning(ex, "Failed to evict local cache for tenant '{TenantKey}' after invalidation.", tenantKey);
-        }
-    }
-
     private async Task EvictLocalAsync(string normalizedKey, CancellationToken cancellationToken)
     {
         _l1.Remove(L1Key(normalizedKey));
@@ -128,9 +121,9 @@ public sealed class CachedTenantStore : ITenantStore, IDisposable
             cancellationToken);
     }
 
-    private static string L1Key(string normalizedKey) => $"tenant:l1:{normalizedKey}";
+    private static string L1Key(string normalizedKey) => TenantCacheKeys.L1(normalizedKey);
 
-    private static string L2Key(string normalizedKey) => $"tenant:meta:{normalizedKey}";
+    private static string L2Key(string normalizedKey) => TenantCacheKeys.L2(normalizedKey);
 
     private static byte[] Serialize(TenantInfo tenant) =>
         JsonSerializer.SerializeToUtf8Bytes(TenantInfoDto.FromDomain(tenant), SerializerOptions);
@@ -146,14 +139,6 @@ public sealed class CachedTenantStore : ITenantStore, IDisposable
         {
             _logger.LogWarning(ex, "Failed to deserialize cached tenant info from L2.");
             return null;
-        }
-    }
-
-    public void Dispose()
-    {
-        if (_invalidator is IDisposable disposable)
-        {
-            disposable.Dispose();
         }
     }
 

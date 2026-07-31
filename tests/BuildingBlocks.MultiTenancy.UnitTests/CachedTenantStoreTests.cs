@@ -29,6 +29,16 @@ public sealed class CachedTenantStoreTests
         invalidator = new FakeTenantCacheInvalidator();
         var options = Options.Create(new MultiTenancyOptions());
 
+        // In the host, the listener is a hosted service started once at startup;
+        // starting it here mirrors that so cross-instance invalidation tests see
+        // the same wiring production does.
+        var listener = new TenantCacheInvalidationListener(
+            invalidator,
+            l1,
+            l2,
+            NullLogger<TenantCacheInvalidationListener>.Instance);
+        listener.StartAsync(CancellationToken.None).GetAwaiter().GetResult();
+
         return new CachedTenantStore(
             innerStore,
             l1,
@@ -128,5 +138,30 @@ public sealed class CachedTenantStoreTests
         await sut.FindByKeyAsync("acme");
 
         inner.FindByKeyCallCount.Should().Be(2);
+    }
+
+    [Fact]
+    public void Store_Instances_Never_Subscribe_To_The_Invalidator()
+    {
+        // Regression guard for the scoped-decorator lifetime bug: CachedTenantStore
+        // shares the (typically Scoped) lifetime of the store it decorates, so a
+        // subscription taken in its constructor would grow by one per request and
+        // its Dispose would tear down the shared Redis subscription after the very
+        // first request. Only the singleton TenantCacheInvalidationListener may
+        // subscribe - exactly once, at host startup.
+        var inner = new FakeTenantStore().Add(FakeTenantStore.CreateSample());
+        var sut = CreateSut(inner, out var invalidator, out var l1);
+        var l2 = new MemoryDistributedCache(Options.Create(new MemoryDistributedCacheOptions()));
+        var options = Options.Create(new MultiTenancyOptions());
+
+        for (var request = 0; request < 100; request++)
+        {
+            _ = new CachedTenantStore(
+                inner, l1, l2, invalidator, options, NullLogger<CachedTenantStore>.Instance);
+        }
+
+        invalidator.SubscriberCount.Should().Be(1, "only the singleton listener subscribes, never the per-scope store");
+        sut.Should().NotBeAssignableTo<IDisposable>(
+            "a scoped decorator must not own disposal of the shared invalidator");
     }
 }
