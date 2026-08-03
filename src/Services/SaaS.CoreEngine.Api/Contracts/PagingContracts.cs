@@ -11,7 +11,15 @@ public sealed record PageRequest
 {
     public const int MaxPageSize = 200;
 
-    [Range(1, int.MaxValue)]
+    /// <summary>
+    /// Capped rather than unbounded: page numbers only have to reach the end of
+    /// a real table, and (Page - 1) * PageSize on an int.MaxValue page overflows
+    /// to a NEGATIVE offset, which Postgres rejects with a 500 - reachable with
+    /// a query string alone.
+    /// </summary>
+    public const int MaxPage = 1_000_000;
+
+    [Range(1, MaxPage)]
     public int Page { get; init; } = 1;
 
     [Range(1, MaxPageSize)]
@@ -19,7 +27,10 @@ public sealed record PageRequest
 
     internal int Take => Math.Clamp(PageSize, 1, MaxPageSize);
 
-    internal int Skip => (Math.Max(Page, 1) - 1) * Take;
+    // Clamped, not just validated: model-binding failures are not fatal by
+    // default for every host configuration, so the arithmetic itself must be
+    // safe regardless of what reached it.
+    internal int Skip => (Math.Clamp(Page, 1, MaxPage) - 1) * Take;
 }
 
 public sealed record PagedResponse<T>(IReadOnlyList<T> Items, int Page, int PageSize, int TotalCount)

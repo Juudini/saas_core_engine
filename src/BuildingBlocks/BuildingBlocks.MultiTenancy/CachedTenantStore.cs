@@ -43,6 +43,25 @@ public sealed class CachedTenantStore : ITenantStore, ITenantCacheControl
     /// </summary>
     private static readonly System.Collections.Concurrent.ConcurrentDictionary<string, SemaphoreSlim> LookupGates = new();
 
+    /// <summary>
+    /// Timestamp of the most recent invalidation seen for a tenant key, used to
+    /// discard a read that started before it. A lookup already in flight when a
+    /// tenant is suspended would otherwise write the pre-commit row into L1/L2
+    /// *after* the eviction ran, re-poisoning the cache for a full TTL - the
+    /// exact staleness window invalidation exists to close.
+    /// </summary>
+    private static readonly System.Collections.Concurrent.ConcurrentDictionary<string, long> InvalidationStamps = new();
+
+    /// <summary>
+    /// Records that a tenant's metadata changed, so any catalog read already in
+    /// flight for it declines to cache what it read. Called both locally
+    /// (InvalidateAsync) and by TenantCacheInvalidationListener when another
+    /// instance publishes an invalidation - a read racing a remote suspension is
+    /// just as capable of re-poisoning this instance's cache as a local one.
+    /// </summary>
+    internal static void MarkInvalidated(string normalizedKey) =>
+        InvalidationStamps.AddOrUpdate(normalizedKey, 1, (_, previous) => previous + 1);
+
     private readonly ITenantStore _inner;
     private readonly IMemoryCache _l1;
     private readonly IDistributedCache _l2;
@@ -105,10 +124,25 @@ public sealed class CachedTenantStore : ITenantStore, ITenantCacheControl
                 return populated;
             }
 
+            // Read the invalidation stamp BEFORE the catalog round-trip, so a
+            // mutation that lands while we are reading is detectable afterwards.
+            var stampBeforeRead = InvalidationStamps.GetValueOrDefault(normalizedKey);
+
             var fromStore = await _inner.FindByKeyAsync(normalizedKey, cancellationToken);
             if (fromStore is null)
             {
                 return null;
+            }
+
+            if (InvalidationStamps.GetValueOrDefault(normalizedKey) != stampBeforeRead)
+            {
+                // The tenant changed under us. Serve what we read - it was true
+                // when the query ran - but do not cache it, so the next request
+                // re-reads instead of us pinning a stale row for a full TTL.
+                _logger.LogDebug(
+                    "Tenant '{TenantKey}' was invalidated during a catalog read; serving the result uncached.",
+                    normalizedKey);
+                return fromStore;
             }
 
             await TryStoreInL2Async(normalizedKey, fromStore, cancellationToken);
@@ -164,6 +198,10 @@ public sealed class CachedTenantStore : ITenantStore, ITenantCacheControl
     public async Task InvalidateAsync(string tenantKey, CancellationToken cancellationToken = default)
     {
         var normalizedKey = tenantKey.Trim().ToLowerInvariant();
+
+        // Stamp first: any catalog read already in flight for this key will see
+        // the change and decline to cache what it read.
+        MarkInvalidated(normalizedKey);
 
         // Local eviction must happen even if Redis is unreachable - this instance
         // can at least stop serving the stale entry itself, and the L1/L2 TTLs

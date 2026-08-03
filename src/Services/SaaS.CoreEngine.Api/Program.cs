@@ -63,7 +63,15 @@ if (!string.IsNullOrWhiteSpace(redisConnectionString))
 {
     builder.Services.AddMemoryCache();
     builder.Services.AddSingleton<StackExchange.Redis.IConnectionMultiplexer>(_ =>
-        StackExchange.Redis.ConnectionMultiplexer.Connect(redisConnectionString));
+    {
+        var redisConfig = StackExchange.Redis.ConfigurationOptions.Parse(redisConnectionString);
+        // Connect lazily rather than refusing to start: the tenant cache is
+        // documented as optional, so an unreachable Redis at boot should
+        // degrade to catalog reads, not take the whole API down. The
+        // multiplexer reconnects on its own once Redis returns.
+        redisConfig.AbortOnConnectFail = false;
+        return StackExchange.Redis.ConnectionMultiplexer.Connect(redisConfig);
+    });
     builder.Services.AddStackExchangeRedisCache(options =>
     {
         options.Configuration = redisConnectionString;
@@ -143,36 +151,61 @@ var operatorClaimType = builder.Configuration
     .GetSection(MultiTenancyOptions.SectionName)["OperatorClaimType"] ?? "saas_operator";
 builder.Services.AddAuthorization(options =>
 {
-    options.AddPolicy(AuthorizationPolicies.SaasOperator,
-        policy => policy.RequireAuthenticatedUser().RequireClaim(operatorClaimType));
+    // The claim's VALUE must be affirmative. RequireClaim(type) alone accepts
+    // any value, so a token asserting saas_operator="false" - exactly what an
+    // IdP emits for a non-operator - would have passed the check.
+    options.AddPolicy(AuthorizationPolicies.SaasOperator, policy => policy
+        .RequireAuthenticatedUser()
+        .RequireAssertion(context => context.User
+            .FindAll(operatorClaimType)
+            .Any(claim => bool.TryParse(claim.Value, out var isOperator) && isOperator)));
 });
 
 // --- Per-partition rate limiting ---
-// Partitioned by tenant key when present (one noisy tenant cannot consume
-// another tenant's request budget - the HTTP-layer sibling of the connection
-// pool bulkhead), by remote IP otherwise. Runs before authentication so floods
-// are shed before any JWT crypto or catalog work.
+// Partitioned by the AUTHENTICATED tenant claim, falling back to remote IP for
+// anonymous traffic. Deliberately not the X-Tenant-Id header: that is
+// attacker-chosen, so keying on it lets anyone drain another tenant's budget by
+// naming them, or dodge their own limit by rotating the value - the limit would
+// be opt-out. The claim is signed, so neither is possible.
+//
+// This is why UseRateLimiter() sits after UseAuthentication(): the cost is JWT
+// signature validation on a flood, which is cheap and CPU-bound, and floods are
+// still shed before tenant resolution touches the catalog.
 var rateLimitSection = builder.Configuration.GetSection("RateLimiting");
 var rateLimitPermits = rateLimitSection.GetValue("PermitLimit", 100);
 var rateLimitWindowSeconds = rateLimitSection.GetValue("WindowSeconds", 10);
-var tenantHeaderName = builder.Configuration
-    .GetSection(MultiTenancyOptions.SectionName)["HeaderName"] ?? "X-Tenant-Id";
+var anonymousRateLimitPermits = rateLimitSection.GetValue("AnonymousPermitLimit", 20);
+var tenantClaimType = builder.Configuration
+    .GetSection(MultiTenancyOptions.SectionName)["TenantClaimType"] ?? "tenant_id";
 builder.Services.AddRateLimiter(options =>
 {
     options.RejectionStatusCode = StatusCodes.Status429TooManyRequests;
     options.GlobalLimiter = PartitionedRateLimiter.Create<HttpContext, string>(context =>
     {
-        var tenantKey = context.Request.Headers[tenantHeaderName].ToString();
-        var partitionKey = string.IsNullOrWhiteSpace(tenantKey)
-            ? $"ip:{context.Connection.RemoteIpAddress}"
-            : $"tenant:{tenantKey.Trim().ToLowerInvariant()}";
+        var tenantClaim = context.User.FindFirst(tenantClaimType)?.Value;
 
-        return RateLimitPartition.GetFixedWindowLimiter(partitionKey, _ => new FixedWindowRateLimiterOptions
+        if (!string.IsNullOrWhiteSpace(tenantClaim))
         {
-            PermitLimit = rateLimitPermits,
-            Window = TimeSpan.FromSeconds(rateLimitWindowSeconds),
-            QueueLimit = 0,
-        });
+            return RateLimitPartition.GetFixedWindowLimiter(
+                $"tenant:{tenantClaim.Trim().ToLowerInvariant()}",
+                _ => new FixedWindowRateLimiterOptions
+                {
+                    PermitLimit = rateLimitPermits,
+                    Window = TimeSpan.FromSeconds(rateLimitWindowSeconds),
+                    QueueLimit = 0,
+                });
+        }
+
+        // Anonymous callers share a per-IP budget and get a tighter one: every
+        // legitimate anonymous request is a health probe or a token request.
+        return RateLimitPartition.GetFixedWindowLimiter(
+            $"ip:{context.Connection.RemoteIpAddress}",
+            _ => new FixedWindowRateLimiterOptions
+            {
+                PermitLimit = anonymousRateLimitPermits,
+                Window = TimeSpan.FromSeconds(rateLimitWindowSeconds),
+                QueueLimit = 0,
+            });
     });
 });
 
@@ -232,9 +265,11 @@ if (app.Environment.IsDevelopment())
 
 app.UseHttpsRedirection();
 
-app.UseRateLimiter();
-
 app.UseAuthentication();
+// After authentication so the limiter can partition on the signed tenant claim
+// rather than a spoofable header, and before tenant resolution so a flood is
+// still shed before it reaches the catalog.
+app.UseRateLimiter();
 app.UseTenantResolution();
 app.UseAuthorization();
 
@@ -260,15 +295,19 @@ app.Use(async (context, next) =>
 
 app.MapControllers();
 
+// Health probes are exempt from rate limiting. They share the anonymous per-IP
+// partition with everything else unauthenticated, so an attacker who exhausts
+// that budget would starve the load balancer's own probes and get this instance
+// pulled from rotation - a self-inflicted outage triggered from outside.
 app.MapHealthChecks("/health/live", new HealthCheckOptions
 {
     Predicate = _ => false, // no checks at all - process liveness only
-});
+}).DisableRateLimiting();
 
 app.MapHealthChecks("/health/ready", new HealthCheckOptions
 {
     Predicate = check => check.Tags.Contains("ready"),
-});
+}).DisableRateLimiting();
 
 // Dev-only JWT issuance for exercising the tenant claim cross-check without a
 // real IdP. Gated on IHostEnvironment so it is unreachable outside Development -

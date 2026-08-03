@@ -26,6 +26,14 @@ public sealed class TenantCredentialProvider : ITenantCredentialProvider
 
     public NpgsqlConnectionStringBuilder Build(TenantDatabaseDescriptor descriptor)
     {
+        if (_options.AllowedHosts.Length == 0)
+        {
+            throw new InvalidOperationException(
+                "TenantCredentials:AllowedHosts is empty, so no tenant database host is permitted. " +
+                "List the hosts of your tenant cluster(s) in configuration - this is required rather " +
+                "than defaulted so a deployment cannot silently inherit a permitted host it never chose.");
+        }
+
         if (!_options.AllowedHosts.Contains(descriptor.Host, StringComparer.OrdinalIgnoreCase))
         {
             throw new InvalidOperationException(

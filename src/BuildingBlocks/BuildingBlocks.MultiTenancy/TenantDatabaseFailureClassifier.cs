@@ -34,6 +34,13 @@ public static class TenantDatabaseFailureClassifier
                 case TenantUnavailableException or BrokenCircuitException or TimeoutRejectedException or TimeoutException:
                     return true;
 
+                // Capacity, not an outage - but from the caller's side it is the
+                // same "this tenant cannot be served right now, retry later"
+                // situation, and 503 + Retry-After is the honest answer. Without
+                // this it escaped as a bare 500 despite documenting otherwise.
+                case TenantConnectionBudgetExceededException:
+                    return true;
+
                 // Order matters: PostgresException IS an NpgsqlException, so the
                 // server-responded case must be matched first.
                 case PostgresException postgres:

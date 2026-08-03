@@ -92,16 +92,6 @@ public sealed class InvoicesController : ControllerBase
         var monthStart = new DateTimeOffset(utcNow.Year, utcNow.Month, 1, 0, 0, 0, TimeSpan.Zero);
         var monthEnd = monthStart.AddMonths(1);
 
-        // Serializable + a row-level count makes the check-then-insert atomic:
-        // concurrent creates can no longer both observe limit-1 and both commit.
-        await using var transaction = await _db.Database.BeginTransactionAsync(
-            System.Data.IsolationLevel.Serializable, cancellationToken);
-
-        var issuedThisMonth = await _db.Invoices
-            .CountAsync(i => i.CreatedAt >= monthStart && i.CreatedAt < monthEnd, cancellationToken);
-
-        _featureFlags.EnsureWithinQuota(InvoicesPerMonthQuotaKey, issuedThisMonth);
-
         var productIds = request.LineItems.Select(l => l.ProductId).Distinct().ToList();
         var products = await _db.Products.Where(p => productIds.Contains(p.Id)).ToListAsync(cancellationToken);
         var productsById = products.ToDictionary(p => p.Id);
@@ -131,6 +121,65 @@ public sealed class InvoicesController : ControllerBase
         }).ToList();
 
         var totals = InvoiceCalculator.Calculate(lineInputs);
+
+        // Serializable makes the quota check-then-insert atomic, but that is
+        // precisely the isolation level that aborts honest work: two concurrent
+        // creates counting the same month legitimately produce SQLSTATE 40001,
+        // which Postgres documents as "retry the whole transaction". Retrying
+        // here is what keeps that an implementation detail instead of a 500 the
+        // caller has to understand. A fresh transaction per attempt is required -
+        // an aborted one cannot be reused.
+        for (var attempt = 1; ; attempt++)
+        {
+            try
+            {
+                return await CreateWithinQuotaAsync(request, customer, totals, monthStart, monthEnd, cancellationToken);
+            }
+            catch (Exception ex) when (attempt <= MaxSerializationRetries && IsConcurrencyRetryable(ex))
+            {
+                _db.ChangeTracker.Clear();
+                // Brief jittered backoff so the retries of two colliding requests
+                // do not line up and collide again.
+                await Task.Delay(Random.Shared.Next(10, 40) * attempt, cancellationToken);
+            }
+        }
+    }
+
+    private const int MaxSerializationRetries = 3;
+
+    /// <summary>
+    /// SQLSTATE 40001 (serialization_failure) and 40P01 (deadlock_detected) are
+    /// the two outcomes Postgres expects the application to retry rather than
+    /// report. Everything else falls through to the exception handlers.
+    /// </summary>
+    private static bool IsConcurrencyRetryable(Exception exception)
+    {
+        for (var current = exception; current is not null; current = current.InnerException)
+        {
+            if (current is Npgsql.PostgresException { SqlState: "40001" or "40P01" })
+            {
+                return true;
+            }
+        }
+
+        return false;
+    }
+
+    private async Task<IActionResult> CreateWithinQuotaAsync(
+        CreateInvoiceRequest request,
+        Customer customer,
+        InvoiceCalculator.InvoiceTotals totals,
+        DateTimeOffset monthStart,
+        DateTimeOffset monthEnd,
+        CancellationToken cancellationToken)
+    {
+        await using var transaction = await _db.Database.BeginTransactionAsync(
+            System.Data.IsolationLevel.Serializable, cancellationToken);
+
+        var issuedThisMonth = await _db.Invoices
+            .CountAsync(i => i.CreatedAt >= monthStart && i.CreatedAt < monthEnd, cancellationToken);
+
+        _featureFlags.EnsureWithinQuota(InvoicesPerMonthQuotaKey, issuedThisMonth);
 
         var now = _timeProvider.GetUtcNow();
         var invoice = new Invoice
@@ -194,6 +243,14 @@ public sealed class InvoicesController : ControllerBase
             return NotFound();
         }
 
+        // Idempotent: a client whose request timed out after the transition
+        // committed must be able to retry without getting a 409 for work that
+        // already succeeded.
+        if (invoice.Status == target)
+        {
+            return Ok(InvoiceDto.FromDomain(invoice));
+        }
+
         if (!InvoiceLifecycle.CanTransition(invoice.Status, target))
         {
             return this.Problem(StatusCodes.Status409Conflict,
@@ -217,12 +274,18 @@ public sealed class InvoicesController : ControllerBase
         }
 
         // Only drafts are erasable. Deleting an issued or paid invoice destroys
-        // a financial record and silently rewrites the tenant's audit history;
-        // the correct way to retire one of those is to Void it.
+        // a financial record and silently rewrites the tenant's audit history.
         if (invoice.Status != InvoiceStatus.Draft)
         {
+            // Only suggest voiding when voiding is actually a legal move from
+            // here - telling the caller to Void an already-Void or Paid invoice
+            // just sends them into a second 409.
+            var remedy = InvoiceLifecycle.CanTransition(invoice.Status, InvoiceStatus.Void)
+                ? " Void it instead."
+                : $" An invoice in {invoice.Status} is final and cannot be removed.";
+
             return this.Problem(StatusCodes.Status409Conflict,
-                $"Only Draft invoices can be deleted; invoice '{invoice.Number}' is {invoice.Status}. Void it instead.");
+                $"Only Draft invoices can be deleted; invoice '{invoice.Number}' is {invoice.Status}.{remedy}");
         }
 
         _db.Invoices.Remove(invoice);
@@ -264,8 +327,11 @@ public sealed class InvoicesController : ControllerBase
         // coordination - a concrete benefit of Database per Tenant, see SDD
         // section 5.2. Numbers may have gaps (rolled-back transactions); live
         // duplicates are the thing that must never happen.
+        // The column MUST be aliased "Value": SqlQuery<T> wraps the statement in
+        // a subquery and projects a column of that exact name, so a bare
+        // SELECT nextval(...) (column "nextval") fails at execution time.
         var next = await _db.Database
-            .SqlQuery<long>($"SELECT nextval('invoice_number_seq')")
+            .SqlQuery<long>($"SELECT nextval('invoice_number_seq') AS \"Value\"")
             .SingleAsync(cancellationToken);
 
         return $"INV-{next:D6}";

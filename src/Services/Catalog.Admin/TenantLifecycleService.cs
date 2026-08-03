@@ -24,15 +24,19 @@ public sealed class TenantLifecycleService
     private readonly ITenantDataSourceProvider _dataSources;
     private readonly TimeProvider _timeProvider;
 
+    private readonly ITenantCredentialProvider _credentialProvider;
+
     public TenantLifecycleService(
         CatalogDbContext db,
         ITenantCacheControl cacheControl,
         ITenantDataSourceProvider dataSources,
+        ITenantCredentialProvider credentialProvider,
         TimeProvider timeProvider)
     {
         _db = db;
         _cacheControl = cacheControl;
         _dataSources = dataSources;
+        _credentialProvider = credentialProvider;
         _timeProvider = timeProvider;
     }
 
@@ -43,6 +47,9 @@ public sealed class TenantLifecycleService
             .Include(t => t.Plan)
             .FirstOrDefaultAsync(t => t.Key == normalizedKey, cancellationToken);
     }
+
+    public Task<bool> PlanExistsAsync(string planCode, CancellationToken cancellationToken = default) =>
+        _db.Plans.AsNoTracking().AnyAsync(p => p.Code == planCode, cancellationToken);
 
     public Task<Tenant?> SuspendAsync(string tenantKey, string? reason, CancellationToken cancellationToken = default) =>
         ChangeStatusAsync(tenantKey, Domain.TenantStatus.Suspended, reason, cancellationToken);
@@ -100,10 +107,25 @@ public sealed class TenantLifecycleService
 
         var before = new { tenant.DbHost, tenant.DbPort, tenant.DbName, tenant.CredentialRef };
 
-        tenant.DbHost = dbHost ?? tenant.DbHost;
-        tenant.DbPort = dbPort ?? tenant.DbPort;
-        tenant.DbName = dbName ?? tenant.DbName;
-        tenant.CredentialRef = credentialRef ?? tenant.CredentialRef;
+        var proposed = new TenantDatabaseDescriptor
+        {
+            Host = dbHost ?? tenant.DbHost,
+            Port = dbPort ?? tenant.DbPort,
+            Database = dbName ?? tenant.DbName,
+            CredentialRef = credentialRef ?? tenant.CredentialRef,
+        };
+
+        // Validate through the same provider the connection layer uses BEFORE
+        // committing. Writing coordinates it will later refuse - a host outside
+        // the allowlist, a database name failing the pattern, an unknown
+        // CredentialRef - answered 200 OK and then broke every request for that
+        // tenant, with the catalog row saying the rotation had succeeded.
+        _credentialProvider.Build(proposed);
+
+        tenant.DbHost = proposed.Host;
+        tenant.DbPort = proposed.Port;
+        tenant.DbName = proposed.Database;
+        tenant.CredentialRef = proposed.CredentialRef;
         tenant.UpdatedAt = _timeProvider.GetUtcNow();
 
         AppendEvent(tenant, "tenant.database_rotated", new

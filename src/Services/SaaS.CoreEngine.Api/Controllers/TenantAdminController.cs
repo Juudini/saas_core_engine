@@ -69,15 +69,22 @@ public sealed class TenantAdminController : ControllerBase
             return this.Problem(StatusCodes.Status400BadRequest, "planCode is required.");
         }
 
-        try
+        // Deliberately narrow: catching every InvalidOperationException here
+        // would relay unrelated internal failures (DI, EF state) to the operator
+        // as a 400 carrying a raw exception message.
+        var tenant = await _lifecycle.FindAsync(tenantKey, cancellationToken);
+        if (tenant is null)
         {
-            var tenant = await _lifecycle.ChangePlanAsync(tenantKey, request.PlanCode, cancellationToken);
-            return tenant is null ? NotFound() : Ok(Describe(tenant));
+            return NotFound();
         }
-        catch (InvalidOperationException ex)
+
+        if (!await _lifecycle.PlanExistsAsync(request.PlanCode, cancellationToken))
         {
-            return this.Problem(StatusCodes.Status400BadRequest, ex.Message);
+            return this.Problem(StatusCodes.Status400BadRequest, $"No plan found with code '{request.PlanCode}'.");
         }
+
+        var updated = await _lifecycle.ChangePlanAsync(tenantKey, request.PlanCode, cancellationToken);
+        return updated is null ? NotFound() : Ok(Describe(updated));
     }
 
     /// <summary>

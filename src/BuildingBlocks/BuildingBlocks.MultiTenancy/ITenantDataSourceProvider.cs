@@ -78,23 +78,47 @@ public sealed class PooledTenantDataSourceProvider : ITenantDataSourceProvider, 
 
     public NpgsqlDataSource Get(TenantInfo tenant)
     {
-        while (true)
+        // Bounded: two callers holding different descriptors for the same tenant
+        // (one mid-rotation with a stale cache entry) would otherwise swap back
+        // and forth indefinitely, each retiring the other's freshly built pool.
+        // After a few attempts, serve the current entry rather than spin - the
+        // descriptors converge as soon as the metadata cache settles, and a
+        // request served by the previous coordinates is far better than one that
+        // never returns.
+        const int maxSwapAttempts = 3;
+
+        Entry entry;
+        for (var attempt = 0; ; attempt++)
         {
-            var entry = _sources.GetOrAdd(tenant.Id, _ => CreateEntry(tenant));
+            entry = _sources.GetOrAdd(tenant.Id, _ => CreateEntry(tenant));
             Interlocked.Exchange(ref entry.LastUsedTicks, DateTime.UtcNow.Ticks);
 
-            if (entry.Descriptor == tenant.Database)
+            if (entry.Descriptor == tenant.Database || attempt >= maxSwapAttempts)
             {
-                return entry.Source.Value;
+                break;
             }
 
             var replacement = CreateEntry(tenant);
             if (_sources.TryUpdate(tenant.Id, replacement, entry))
             {
-                DisposeEntry(entry);
+                RetireEntry(entry);
             }
             // Whether this thread won the swap or another did, loop to read the
             // current winner rather than assuming ours went in.
+        }
+
+        try
+        {
+            return entry.Source.Value;
+        }
+        catch
+        {
+            // A Lazy that faults caches the exception forever, so the tenant
+            // would never recover from a transient construction failure and its
+            // slot would sit on the connection budget permanently. Drop the
+            // faulted entry so the next request builds a fresh one.
+            _sources.TryRemove(new KeyValuePair<TenantId, Entry>(tenant.Id, entry));
+            throw;
         }
     }
 
@@ -116,7 +140,7 @@ public sealed class PooledTenantDataSourceProvider : ITenantDataSourceProvider, 
             // be wrong - so only remove when it is still the same instance.
             if (_sources.TryRemove(new KeyValuePair<TenantId, Entry>(tenantId, entry)))
             {
-                DisposeEntry(entry);
+                RetireEntry(entry);
                 released++;
             }
         }
@@ -128,7 +152,7 @@ public sealed class PooledTenantDataSourceProvider : ITenantDataSourceProvider, 
     {
         if (_sources.TryRemove(tenantId, out var entry))
         {
-            DisposeEntry(entry);
+            RetireEntry(entry);
         }
     }
 
@@ -154,11 +178,45 @@ public sealed class PooledTenantDataSourceProvider : ITenantDataSourceProvider, 
             LazyThreadSafetyMode.ExecutionAndPublication));
     }
 
-    private static void DisposeEntry(Entry entry)
+    /// <summary>
+    /// Retires a data source without disposing it out from under work in flight.
+    ///
+    /// Get() hands callers a raw NpgsqlDataSource, and a request holds it for the
+    /// duration of its DbContext - well past the moment Evict, a descriptor
+    /// swap, or the reaper decides to retire it. Disposing immediately would
+    /// throw ObjectDisposedException inside an unrelated in-flight request, so
+    /// the source is unlinked now and disposed after a grace period that
+    /// comfortably outlives any single request.
+    /// </summary>
+    private void RetireEntry(Entry entry)
     {
         // If another thread is mid-creation, IsValueCreated is still false and the
         // freshly built source is simply left to the finalizer - a bounded,
         // extremely narrow race that beats forcing creation just to dispose.
+        if (!entry.Source.IsValueCreated)
+        {
+            return;
+        }
+
+        var source = entry.Source.Value;
+        var grace = _options.RetiredDataSourceGracePeriod;
+
+        if (grace <= TimeSpan.Zero)
+        {
+            source.Dispose();
+            return;
+        }
+
+        _ = Task.Delay(grace).ContinueWith(
+            _ => source.Dispose(),
+            CancellationToken.None,
+            TaskContinuationOptions.ExecuteSynchronously,
+            TaskScheduler.Default);
+    }
+
+    /// <summary>Disposes immediately - only safe once nothing can still be using the source.</summary>
+    private static void DisposeEntryNow(Entry entry)
+    {
         if (entry.Source.IsValueCreated)
         {
             entry.Source.Value.Dispose();
@@ -178,9 +236,12 @@ public sealed class PooledTenantDataSourceProvider : ITenantDataSourceProvider, 
 
     public void Dispose()
     {
+        // Immediate, unlike retirement: the host is shutting down, so there is
+        // no in-flight request left to protect and a deferred dispose would
+        // simply never run.
         foreach (var entry in _sources.Values)
         {
-            DisposeEntry(entry);
+            DisposeEntryNow(entry);
         }
         _sources.Clear();
     }
