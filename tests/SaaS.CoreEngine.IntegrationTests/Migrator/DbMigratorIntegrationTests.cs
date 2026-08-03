@@ -119,7 +119,10 @@ public sealed class DbMigratorIntegrationTests : IAsyncLifetime
         return dllPath;
     }
 
-    private async Task<(int ExitCode, string StdOut)> RunMigratorAsync(params string[] extraArgs)
+    private Task<(int ExitCode, string StdOut)> RunMigratorAsync(params string[] extraArgs) =>
+        RunMigratorAsync(allowedHosts: null, extraArgs);
+
+    private async Task<(int ExitCode, string StdOut)> RunMigratorAsync(string[]? allowedHosts, params string[] extraArgs)
     {
         var dllPath = FindMigratorAssembly();
         var startInfo = new ProcessStartInfo("dotnet", [dllPath, ..extraArgs])
@@ -129,8 +132,19 @@ public sealed class DbMigratorIntegrationTests : IAsyncLifetime
             UseShellExecute = false,
         };
         startInfo.Environment["ConnectionStrings__Catalog"] = _catalogContainer.GetConnectionString();
-        startInfo.Environment["DOTNET_TENANT_USERNAME"] = "postgres";
-        startInfo.Environment["DOTNET_TENANT_PASSWORD"] = "postgres";
+
+        // The migrator resolves tenant credentials through the same
+        // TenantCredentials configuration the API uses (host allowlist +
+        // CredentialRef), so the test host supplies them the same way a
+        // deployment would - no username/password switches exist any more.
+        startInfo.Environment["TenantCredentials__Credentials__test__Username"] = "postgres";
+        startInfo.Environment["TenantCredentials__Credentials__test__Password"] = "postgres";
+
+        var hosts = allowedHosts ?? ["localhost", "127.0.0.1"];
+        for (var i = 0; i < hosts.Length; i++)
+        {
+            startInfo.Environment[$"TenantCredentials__AllowedHosts__{i}"] = hosts[i];
+        }
 
         using var process = Process.Start(startInfo)!;
         var stdOutTask = process.StandardOutput.ReadToEndAsync();
@@ -197,5 +211,62 @@ public sealed class DbMigratorIntegrationTests : IAsyncLifetime
         output.Should().Contain("tenant-a: Applied");
         output.Should().NotContain("tenant-b:");
         output.Should().NotContain("tenant-unreachable:");
+    }
+
+    [Fact]
+    public async Task Unknown_Tenant_Filter_Exits_Nonzero()
+    {
+        // A deploy step that asks for one specific tenant and migrates nothing
+        // must not report success - it used to exit 0 and go green.
+        var (exitCode, output) = await RunMigratorAsync("--tenant", "no-such-tenant");
+
+        exitCode.Should().Be(1, $"Output:\n{output}");
+        output.Should().Contain("No active tenant found");
+    }
+
+    [Fact]
+    public async Task Unknown_Option_Is_Rejected_Instead_Of_Silently_Migrating_Everything()
+    {
+        // "--dry-runn" used to be ignored, performing a REAL migration of every
+        // tenant while the operator believed they were doing a dry run.
+        var (exitCode, output) = await RunMigratorAsync("--dry-runn");
+
+        exitCode.Should().Be(2, $"Output:\n{output}");
+        output.Should().Contain("Unknown option");
+
+        var catalogOptions = new DbContextOptionsBuilder<CatalogDbContext>()
+            .UseNpgsql(_catalogContainer.GetConnectionString())
+            .Options;
+        await using var catalogDb = new CatalogDbContext(catalogOptions);
+        (await catalogDb.TenantMigrationHistories.AnyAsync())
+            .Should().BeFalse("a rejected command line must not touch any tenant database");
+    }
+
+    [Fact]
+    public async Task Host_Outside_The_Allowlist_Is_Refused_Rather_Than_Connected_To()
+    {
+        // The migrator resolves credentials through the same allowlist the API
+        // enforces; it previously built connection strings straight from catalog
+        // rows, so a tampered row could point it at any host.
+        var (exitCode, output) = await RunMigratorAsync(["example.invalid"], "--tenant", "tenant-a");
+
+        exitCode.Should().Be(1, $"Output:\n{output}");
+        output.Should().Contain("allowlist");
+    }
+
+    [Fact]
+    public async Task Applied_Migration_Records_The_Schema_Version_On_The_Tenant_Row()
+    {
+        var (exitCode, output) = await RunMigratorAsync("--tenant", "tenant-a");
+        exitCode.Should().Be(0, $"Output:\n{output}");
+
+        var catalogOptions = new DbContextOptionsBuilder<CatalogDbContext>()
+            .UseNpgsql(_catalogContainer.GetConnectionString())
+            .Options;
+        await using var catalogDb = new CatalogDbContext(catalogOptions);
+
+        var tenant = await catalogDb.Tenants.SingleAsync(t => t.Id == _tenantA.Id);
+        tenant.SchemaVersion.Should().NotBeNullOrWhiteSpace(
+            "the catalog must be able to answer what schema each tenant is on without connecting to it");
     }
 }
