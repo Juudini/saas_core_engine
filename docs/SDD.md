@@ -131,6 +131,16 @@ from the constructor.
   one being a live, undisposed pool), and each entry remembers the descriptor it
   was built from, so changed coordinates swap in a fresh source instead of
   freezing a tenant's first-seen host for the process lifetime.
+- **The per-tenant bound is only half a bulkhead.** `MaxPoolSizePerTenant` caps
+  each tenant; nothing caps their sum. At 20 connections and a few hundred
+  tenants, one process can demand more than a Postgres cluster's
+  `max_connections`, and the tenant that trips that ceiling takes down every
+  tenant on the cluster — the cross-tenant failure the bulkhead exists to
+  prevent. `MultiTenancyOptions.MaxTotalPoolSize` is the aggregate budget,
+  enforced when admitting a tenant that does not yet hold a data source, and
+  `TenantDataSourceReaper` returns capacity from tenants idle longer than
+  `DataSourceIdleTimeout`. Reaping is also what keeps the cache from growing for
+  the lifetime of a long-running process.
 - `TenantDbContext`: base class taking a **non-generic** `DbContextOptions`.
   Any derived context (e.g. `BillingDbContext`) must take
   `DbContextOptions<TDerived>` and pass it to the base constructor. This is
@@ -168,6 +178,12 @@ L2 is an optimization, never an availability dependency: Redis read/write
 failures are logged and swallowed, degrading to catalog reads — the same
 behavior as running with no Redis configured. Letting them escape turned an
 optional cache into a fleet-wide outage for every tenant.
+
+Catalog reads are **single-flighted per tenant key**. Without that, the instant a
+popular tenant's entry expires every concurrent request for it misses together
+and stampedes L3 — the load spike arriving exactly when the cache was supposed to
+be shielding the database. The gate map holds only keys currently being looked
+up, so probe traffic with garbage keys cannot grow it.
 
 **Invalidation**: `RedisTenantCacheInvalidator` uses Redis Pub/Sub on channel
 `tenant:invalidate`. When any API instance suspends/updates a tenant, it

@@ -58,6 +58,28 @@ public sealed class MultiTenancyOptions
     public int MaxPoolSizePerTenant { get; set; } = 20;
 
     /// <summary>
+    /// Aggregate ceiling on connections this process may commit across ALL
+    /// tenants (0 disables the check). MaxPoolSizePerTenant alone bounds each
+    /// tenant but not their sum, so a few hundred tenants at 20 each can demand
+    /// far more than a Postgres cluster's max_connections - and the tenant that
+    /// hits that ceiling breaks every tenant on the cluster, which is exactly
+    /// the cross-tenant failure the bulkhead exists to prevent.
+    ///
+    /// Default 400 = 20 tenants at the default per-tenant size. Raise it
+    /// together with the cluster's max_connections, or shorten
+    /// DataSourceIdleTimeout so quiet tenants return capacity sooner.
+    /// </summary>
+    public int MaxTotalPoolSize { get; set; } = 400;
+
+    /// <summary>
+    /// How long a tenant may go without a request before its pooled data source
+    /// is disposed and its share of the connection budget returned. Also what
+    /// stops the per-tenant caches growing for the lifetime of a long-running
+    /// process. Set to TimeSpan.Zero to disable idle eviction.
+    /// </summary>
+    public TimeSpan DataSourceIdleTimeout { get; set; } = TimeSpan.FromMinutes(20);
+
+    /// <summary>
     /// Npgsql connection-establishment timeout in seconds for every tenant data
     /// source. Kept aggressive by default: a slow connection failure is worse
     /// than a fast one - see SDD section 6.

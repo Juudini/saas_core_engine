@@ -141,6 +141,50 @@ public sealed class CachedTenantStoreTests
     }
 
     [Fact]
+    public async Task Concurrent_Misses_For_One_Tenant_Reach_The_Store_Once()
+    {
+        // Cache stampede: the instant a popular tenant's entry expires, every
+        // concurrent request for it misses together and hits the catalog at the
+        // same moment - the load spike lands exactly when the cache was supposed
+        // to be shielding the database.
+        var inner = new FakeTenantStore().Add(FakeTenantStore.CreateSample()).WithLookupDelay(TimeSpan.FromMilliseconds(60));
+        var sut = CreateSut(inner, out _, out _);
+        using var startGate = new ManualResetEventSlim(false);
+
+        var lookups = Enumerable.Range(0, 24).Select(_ => Task.Run(async () =>
+        {
+            startGate.Wait();
+            return await sut.FindByKeyAsync("acme");
+        })).ToArray();
+
+        startGate.Set();
+        var results = await Task.WhenAll(lookups);
+
+        results.Should().OnlyContain(t => t != null && t.Key == "acme");
+        inner.FindByKeyCallCount.Should().Be(1, "concurrent misses are single-flighted through one catalog read");
+    }
+
+    [Fact]
+    public async Task Concurrent_Misses_For_Different_Tenants_Are_Not_Serialized_Against_Each_Other()
+    {
+        // The single-flight gate must be per key: one gate for everything would
+        // turn every cache miss in the fleet into a queue behind one slow tenant.
+        var inner = new FakeTenantStore()
+            .Add(FakeTenantStore.CreateSample("acme"))
+            .Add(FakeTenantStore.CreateSample("globex"))
+            .WithLookupDelay(TimeSpan.FromMilliseconds(150));
+        var sut = CreateSut(inner, out _, out _);
+
+        var stopwatch = System.Diagnostics.Stopwatch.StartNew();
+        await Task.WhenAll(sut.FindByKeyAsync("acme"), sut.FindByKeyAsync("globex"));
+        stopwatch.Stop();
+
+        inner.FindByKeyCallCount.Should().Be(2);
+        stopwatch.Elapsed.Should().BeLessThan(TimeSpan.FromMilliseconds(280),
+            "two different tenants must resolve concurrently, not one after the other");
+    }
+
+    [Fact]
     public void Store_Instances_Never_Subscribe_To_The_Invalidator()
     {
         // Regression guard for the scoped-decorator lifetime bug: CachedTenantStore

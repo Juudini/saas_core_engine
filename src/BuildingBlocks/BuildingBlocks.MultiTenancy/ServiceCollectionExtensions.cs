@@ -2,6 +2,8 @@ using Microsoft.EntityFrameworkCore;
 using Microsoft.Extensions.Caching.Distributed;
 using Microsoft.Extensions.Configuration;
 using Microsoft.Extensions.DependencyInjection;
+using Microsoft.Extensions.DependencyInjection.Extensions;
+using Microsoft.Extensions.Hosting;
 
 namespace BuildingBlocks.MultiTenancy;
 
@@ -89,6 +91,12 @@ public static class ServiceCollectionExtensions
         services.Configure<TenantCredentialOptions>(configuration.GetSection(TenantCredentialOptions.SectionName));
         services.AddSingleton<ITenantCredentialProvider, TenantCredentialProvider>();
         services.AddSingleton<ITenantDataSourceProvider, PooledTenantDataSourceProvider>();
+        // Returns the connection budget (and bounds cache growth) for tenants
+        // that have gone quiet. TryAdd keeps a second AddTenantDbContext<T> call
+        // from starting a second reaper.
+        services.TryAddSingleton(TimeProvider.System);
+        services.TryAddEnumerable(
+            ServiceDescriptor.Singleton<IHostedService, TenantDataSourceReaper>());
         services.AddTenantResilience();
 
         services.AddDbContext<TContext>((sp, options) =>

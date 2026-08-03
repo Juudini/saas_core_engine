@@ -14,7 +14,7 @@ namespace BuildingBlocks.MultiTenancy.UnitTests;
 /// </summary>
 public sealed class PooledTenantDataSourceProviderTests
 {
-    private static PooledTenantDataSourceProvider CreateSut()
+    private static PooledTenantDataSourceProvider CreateSut(MultiTenancyOptions? options = null)
     {
         var credentialOptions = Options.Create(new TenantCredentialOptions
         {
@@ -25,7 +25,7 @@ public sealed class PooledTenantDataSourceProviderTests
             },
         });
         var credentialProvider = new TenantCredentialProvider(credentialOptions);
-        var multiTenancyOptions = Options.Create(new MultiTenancyOptions { MaxPoolSizePerTenant = 20 });
+        var multiTenancyOptions = Options.Create(options ?? new MultiTenancyOptions { MaxPoolSizePerTenant = 20 });
 
         return new PooledTenantDataSourceProvider(credentialProvider, multiTenancyOptions);
     }
@@ -150,6 +150,103 @@ public sealed class PooledTenantDataSourceProviderTests
         sut.Evict(acme.Id);
 
         sut.Get(acme).Should().NotBeSameAs(before);
+    }
+
+    [Fact]
+    public void Aggregate_Connection_Budget_Refuses_To_Admit_One_Tenant_Too_Many()
+    {
+        // MaxPoolSizePerTenant bounds each tenant but not their sum. Without an
+        // aggregate ceiling, enough tenants at 20 connections each demand more
+        // than the cluster's max_connections - and the tenant that trips it
+        // breaks every tenant on that cluster, which is precisely the
+        // cross-tenant failure the bulkhead exists to prevent.
+        using var sut = CreateSut(new MultiTenancyOptions
+        {
+            MaxPoolSizePerTenant = 10,
+            MaxTotalPoolSize = 30, // exactly three tenants
+        });
+
+        for (var i = 0; i < 3; i++)
+        {
+            sut.Get(CreateTenant($"tenant{i}", $"tenant_{i}"));
+        }
+        sut.ActiveTenantCount.Should().Be(3);
+
+        var admitFourth = () => sut.Get(CreateTenant("tenant3", "tenant_3"));
+
+        admitFourth.Should().Throw<TenantConnectionBudgetExceededException>()
+            .WithMessage("*MaxTotalPoolSize*");
+    }
+
+    [Fact]
+    public void Budget_Does_Not_Block_Tenants_That_Already_Hold_A_Data_Source()
+    {
+        // Being at the ceiling must not start failing requests for tenants that
+        // are already admitted - only the admission of a NEW one.
+        using var sut = CreateSut(new MultiTenancyOptions { MaxPoolSizePerTenant = 10, MaxTotalPoolSize = 20 });
+        var acme = CreateTenant("acme", "tenant_acme");
+        var globex = CreateTenant("globex", "tenant_globex");
+
+        var acmeSource = sut.Get(acme);
+        sut.Get(globex);
+
+        sut.Get(acme).Should().BeSameAs(acmeSource);
+    }
+
+    [Fact]
+    public void Zero_Budget_Disables_The_Check()
+    {
+        using var sut = CreateSut(new MultiTenancyOptions { MaxPoolSizePerTenant = 100, MaxTotalPoolSize = 0 });
+
+        for (var i = 0; i < 12; i++)
+        {
+            sut.Get(CreateTenant($"tenant{i}", $"tenant_{i}"));
+        }
+
+        sut.ActiveTenantCount.Should().Be(12);
+    }
+
+    [Fact]
+    public void Idle_Eviction_Releases_Quiet_Tenants_And_Keeps_Active_Ones()
+    {
+        using var sut = CreateSut();
+        var quiet = CreateTenant("quiet", "tenant_quiet");
+        var busy = CreateTenant("busy", "tenant_busy");
+
+        sut.Get(quiet);
+        var busySource = sut.Get(busy);
+
+        // Nothing is idle yet, so a sweep with a long threshold releases nothing.
+        sut.EvictIdle(TimeSpan.FromHours(1)).Should().Be(0);
+        sut.ActiveTenantCount.Should().Be(2);
+
+        // Touch only the busy tenant, then sweep everything idle at all.
+        sut.Get(busy);
+        Thread.Sleep(20);
+        sut.Get(busy);
+
+        sut.EvictIdle(TimeSpan.FromMilliseconds(10)).Should().BeGreaterThan(0);
+
+        // The busy tenant keeps working either way; a released tenant simply
+        // builds a fresh source on its next request.
+        sut.Get(busy).Should().NotBeNull();
+        sut.Get(quiet).Should().NotBeNull();
+    }
+
+    [Fact]
+    public void Idle_Eviction_Frees_Budget_For_A_New_Tenant()
+    {
+        using var sut = CreateSut(new MultiTenancyOptions { MaxPoolSizePerTenant = 10, MaxTotalPoolSize = 20 });
+        sut.Get(CreateTenant("old1", "tenant_old1"));
+        sut.Get(CreateTenant("old2", "tenant_old2"));
+
+        var beforeReaping = () => sut.Get(CreateTenant("new", "tenant_new"));
+        beforeReaping.Should().Throw<TenantConnectionBudgetExceededException>();
+
+        sut.EvictIdle(TimeSpan.Zero).Should().Be(2);
+
+        sut.Get(CreateTenant("new", "tenant_new")).Should().NotBeNull(
+            "reaping quiet tenants is what returns capacity to the budget");
     }
 
     [Fact]

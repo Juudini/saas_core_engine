@@ -34,6 +34,15 @@ public sealed class CachedTenantStore : ITenantStore, ITenantCacheControl
         DefaultIgnoreCondition = JsonIgnoreCondition.WhenWritingNull,
     };
 
+    /// <summary>
+    /// One in-flight L3 lookup per tenant key, process-wide. Without it, the
+    /// moment a popular tenant's entry expires every concurrent request for it
+    /// misses together and stampedes the catalog - the load spike lands exactly
+    /// when the cache was supposed to be protecting the database. Static because
+    /// this store is Scoped: per-instance state would coordinate nothing.
+    /// </summary>
+    private static readonly System.Collections.Concurrent.ConcurrentDictionary<string, SemaphoreSlim> LookupGates = new();
+
     private readonly ITenantStore _inner;
     private readonly IMemoryCache _l1;
     private readonly IDistributedCache _l2;
@@ -83,15 +92,42 @@ public sealed class CachedTenantStore : ITenantStore, ITenantCacheControl
             }
         }
 
-        var fromStore = await _inner.FindByKeyAsync(normalizedKey, cancellationToken);
-        if (fromStore is null)
+        // Single-flight the catalog read: concurrent misses for the same tenant
+        // wait for the first one instead of all hitting L3 together.
+        var gate = LookupGates.GetOrAdd(normalizedKey, _ => new SemaphoreSlim(1, 1));
+        await gate.WaitAsync(cancellationToken);
+        try
         {
-            return null;
-        }
+            // The winner populated L1 while we waited - re-check before spending
+            // a catalog round-trip of our own.
+            if (_l1.TryGetValue(l1CacheKey, out TenantInfo? populated))
+            {
+                return populated;
+            }
 
-        await TryStoreInL2Async(normalizedKey, fromStore, cancellationToken);
-        StoreInL1(l1CacheKey, fromStore);
-        return fromStore;
+            var fromStore = await _inner.FindByKeyAsync(normalizedKey, cancellationToken);
+            if (fromStore is null)
+            {
+                return null;
+            }
+
+            await TryStoreInL2Async(normalizedKey, fromStore, cancellationToken);
+            StoreInL1(l1CacheKey, fromStore);
+            return fromStore;
+        }
+        finally
+        {
+            gate.Release();
+            // Keep the gate map bounded by the number of tenants being looked up
+            // right now rather than every key ever seen (including garbage keys
+            // from probes). Removing while another thread holds a reference is
+            // safe: that thread still releases the instance it captured, and a
+            // later arrival simply creates a fresh gate.
+            if (gate.CurrentCount == 1)
+            {
+                LookupGates.TryRemove(new KeyValuePair<string, SemaphoreSlim>(normalizedKey, gate));
+            }
+        }
     }
 
     private async Task<byte[]?> TryGetFromL2Async(string normalizedKey, CancellationToken cancellationToken)

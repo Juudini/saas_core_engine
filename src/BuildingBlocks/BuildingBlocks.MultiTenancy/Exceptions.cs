@@ -40,6 +40,28 @@ public sealed class TenantUnavailableException : Exception
 }
 
 /// <summary>
+/// Thrown when admitting another tenant would exceed the process's aggregate
+/// connection budget (MultiTenancyOptions.MaxTotalPoolSize). Maps to 503 like
+/// any other "this tenant cannot be served right now" condition, but the cause
+/// is capacity planning, not a database outage - the message says which knob to
+/// turn.
+/// </summary>
+public sealed class TenantConnectionBudgetExceededException : Exception
+{
+    public TenantId TenantId { get; }
+
+    public TenantConnectionBudgetExceededException(
+        TenantId tenantId, int activeTenants, int perTenantPoolSize, int maxTotalPoolSize)
+        : base($"Admitting tenant '{tenantId}' would commit {(activeTenants + 1) * perTenantPoolSize} connections " +
+               $"across {activeTenants + 1} tenants, over the configured MaxTotalPoolSize of {maxTotalPoolSize}. " +
+               "Raise MultiTenancy:MaxTotalPoolSize (and the cluster's max_connections), shorten " +
+               "MultiTenancy:DataSourceIdleTimeout, or spread tenants across more instances.")
+    {
+        TenantId = tenantId;
+    }
+}
+
+/// <summary>
 /// Thrown when the active tenant's plan does not include the requested feature.
 /// Maps to 403 Forbidden with a required_plan hint - never 404, see SDD section 4.
 /// A 404 would hide the feature's existence and turn a sales moment into a
