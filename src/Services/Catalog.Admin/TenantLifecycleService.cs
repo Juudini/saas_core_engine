@@ -135,10 +135,16 @@ public sealed class TenantLifecycleService
 
         var proposed = new TenantDatabaseDescriptor
         {
-            Host = dbHost ?? tenant.DbHost,
+            // Canonicalized before validation and persistence. DNS is
+            // case-insensitive, so "Postgres-Tenants" and "postgres-tenants" name
+            // one machine - storing them verbatim made them two different keys in
+            // the (host, port, database) unique index, which is the only thing
+            // stopping two tenants being pointed at the SAME physical database.
+            // The column is citext as well, so this is belt and braces.
+            Host = (dbHost ?? tenant.DbHost).Trim().ToLowerInvariant(),
             Port = dbPort ?? tenant.DbPort,
-            Database = dbName ?? tenant.DbName,
-            CredentialRef = credentialRef ?? tenant.CredentialRef,
+            Database = (dbName ?? tenant.DbName).Trim(),
+            CredentialRef = (credentialRef ?? tenant.CredentialRef).Trim(),
         };
 
         // Validate through the same provider the connection layer uses BEFORE

@@ -34,7 +34,16 @@ public sealed class TenantCredentialProvider : ITenantCredentialProvider
                 "than defaulted so a deployment cannot silently inherit a permitted host it never chose.");
         }
 
-        if (!_options.AllowedHosts.Contains(descriptor.Host, StringComparer.OrdinalIgnoreCase))
+        // Resolved to the allowlist's own spelling, not the descriptor's. The
+        // allowlist check is case-insensitive because DNS is, so passing the
+        // descriptor's casing through would let one machine be referred to by
+        // several spellings - and the catalog's (host, port, database) unique
+        // index, the only structural guard against two tenants sharing a
+        // physical database, would see those as different hosts.
+        var canonicalHost = _options.AllowedHosts
+            .FirstOrDefault(host => host.Equals(descriptor.Host, StringComparison.OrdinalIgnoreCase));
+
+        if (canonicalHost is null)
         {
             throw new InvalidTenantDatabaseDescriptorException(
                 $"Tenant database host '{descriptor.Host}' is not in the configured allowlist. " +
@@ -65,7 +74,7 @@ public sealed class TenantCredentialProvider : ITenantCredentialProvider
 
         return new NpgsqlConnectionStringBuilder
         {
-            Host = descriptor.Host,
+            Host = canonicalHost,
             Port = descriptor.Port,
             Database = descriptor.Database,
             Username = credential.Username,

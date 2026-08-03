@@ -117,10 +117,7 @@ public sealed class CachedTenantStore : ITenantStore, ITenantCacheControl
             {
                 if (InvalidationStamps.GetValueOrDefault(normalizedKey) != stampBeforeL2)
                 {
-                    _logger.LogDebug(
-                        "Tenant '{TenantKey}' was invalidated during an L2 read; serving the result uncached.",
-                        normalizedKey);
-                    return fromL2;
+                    return LogAndReturnUncached(normalizedKey, fromL2, "L2 read");
                 }
 
                 StoreInL1(l1CacheKey, fromL2);
@@ -156,14 +153,28 @@ public sealed class CachedTenantStore : ITenantStore, ITenantCacheControl
                 // The tenant changed under us. Serve what we read - it was true
                 // when the query ran - but do not cache it, so the next request
                 // re-reads instead of us pinning a stale row for a full TTL.
-                _logger.LogDebug(
-                    "Tenant '{TenantKey}' was invalidated during a catalog read; serving the result uncached.",
-                    normalizedKey);
-                return fromStore;
+                return LogAndReturnUncached(normalizedKey, fromStore, "catalog read");
             }
 
-            await TryStoreInL2Async(normalizedKey, fromStore, cancellationToken);
+            // L1 first, then L2: writing L1 last meant an invalidation arriving
+            // during the awaited Redis SET was invisible, and the stale row went
+            // into L1 anyway - with L2 already removed, nothing would evict it
+            // again for a full L1 TTL.
             StoreInL1(l1CacheKey, fromStore);
+            await TryStoreInL2Async(normalizedKey, fromStore, cancellationToken);
+
+            // Re-check AFTER the writes and undo them on a mismatch. The pre-write
+            // check cannot see an invalidation that lands mid-write, and this is
+            // the variant no other mechanism rescues: on an instance that did not
+            // handle the admin call, the listener's own L1 eviction has already
+            // run by the time this write happens.
+            if (InvalidationStamps.GetValueOrDefault(normalizedKey) != stampBeforeRead)
+            {
+                _l1.Remove(l1CacheKey);
+                await TryRemoveFromL2Async(normalizedKey, cancellationToken);
+                return LogAndReturnUncached(normalizedKey, fromStore, "cache write");
+            }
+
             return fromStore;
         }
         finally
@@ -178,6 +189,27 @@ public sealed class CachedTenantStore : ITenantStore, ITenantCacheControl
             {
                 LookupGates.TryRemove(new KeyValuePair<string, SemaphoreSlim>(normalizedKey, gate));
             }
+        }
+    }
+
+    private TenantInfo LogAndReturnUncached(string normalizedKey, TenantInfo tenant, string during)
+    {
+        _logger.LogDebug(
+            "Tenant '{TenantKey}' was invalidated during a {Phase}; serving the result uncached.",
+            normalizedKey,
+            during);
+        return tenant;
+    }
+
+    private async Task TryRemoveFromL2Async(string normalizedKey, CancellationToken cancellationToken)
+    {
+        try
+        {
+            await _l2.RemoveAsync(L2Key(normalizedKey), cancellationToken);
+        }
+        catch (Exception ex) when (ex is not OperationCanceledException)
+        {
+            _logger.LogWarning(ex, "Failed to remove a superseded L2 tenant cache entry.");
         }
     }
 
@@ -216,8 +248,25 @@ public sealed class CachedTenantStore : ITenantStore, ITenantCacheControl
     {
         var normalizedKey = tenantKey.Trim().ToLowerInvariant();
 
-        // Stamp first: any catalog read already in flight for this key will see
-        // the change and decline to cache what it read.
+        // Order matters. The shared L2 entry is removed BEFORE the stamp is
+        // bumped, so a concurrent reader is left with only two possibilities:
+        // it sees the removal (L2 miss, falls through to a fresh catalog read),
+        // or it sees the bump on its post-read check and declines to cache.
+        // Bumping first left a gap where a reader sampled the already-bumped
+        // stamp on both sides of an L2 hit that had not been removed yet, and so
+        // passed the guard with a stale row.
+        try
+        {
+            await _l2.RemoveAsync(L2Key(normalizedKey), cancellationToken);
+        }
+        catch (Exception ex) when (ex is not OperationCanceledException)
+        {
+            _logger.LogError(ex,
+                "Failed to remove the shared L2 entry for tenant '{TenantKey}'; other instances may serve " +
+                "stale metadata until it expires.",
+                normalizedKey);
+        }
+
         MarkInvalidated(normalizedKey);
 
         // Local eviction must happen even if Redis is unreachable - this instance
@@ -227,13 +276,12 @@ public sealed class CachedTenantStore : ITenantStore, ITenantCacheControl
 
         try
         {
-            await _l2.RemoveAsync(L2Key(normalizedKey), cancellationToken);
             await _invalidator.PublishInvalidationAsync(normalizedKey, cancellationToken);
         }
         catch (Exception ex) when (ex is not OperationCanceledException)
         {
             _logger.LogError(ex,
-                "Failed to propagate invalidation for tenant '{TenantKey}'. This instance evicted its " +
+                "Failed to publish invalidation for tenant '{TenantKey}'. This instance evicted its " +
                 "local entry; other instances will serve stale metadata until their TTL expires.",
                 normalizedKey);
         }

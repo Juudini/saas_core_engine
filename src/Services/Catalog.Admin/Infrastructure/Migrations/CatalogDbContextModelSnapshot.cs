@@ -109,7 +109,7 @@ namespace Catalog.Admin.Infrastructure.Migrations
                     b.Property<string>("DbHost")
                         .IsRequired()
                         .HasMaxLength(256)
-                        .HasColumnType("character varying(256)");
+                        .HasColumnType("citext");
 
                     b.Property<string>("DbName")
                         .IsRequired()

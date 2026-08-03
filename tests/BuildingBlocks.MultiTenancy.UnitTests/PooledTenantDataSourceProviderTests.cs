@@ -109,6 +109,27 @@ public sealed class PooledTenantDataSourceProviderTests
     }
 
     [Fact]
+    public void Differently_Cased_Hosts_Resolve_To_The_Same_Physical_Database()
+    {
+        // DNS is case-insensitive, so these name one machine. The catalog's
+        // (DbHost, DbPort, DbName) unique index is the only structural guard
+        // against two tenants sharing a physical database, and it compared
+        // ordinally until DbHost became citext - so "Postgres-Tenants" and
+        // "postgres-tenants" were two distinct keys for the same database, and
+        // the constraint that exists to forbid exactly that reported no
+        // conflict. This pins the connection layer's half: the host is treated
+        // case-insensitively rather than being passed through as a new identity.
+        using var sut = CreateSut();
+        var tenant = CreateTenant("acme", "tenant_acme");
+        var upperCasedHost = tenant with { Database = tenant.Database with { Host = "LOCALHOST" } };
+
+        var source = sut.Get(upperCasedHost);
+
+        source.ConnectionString.Should().Contain("localhost",
+            "an allowlisted host must not become a different identity by being spelled differently");
+    }
+
+    [Fact]
     public void Out_Of_Range_Port_Is_Rejected_Before_A_Connection_String_Is_Built()
     {
         // The admin API accepts a port from an operator, so an out-of-range value
