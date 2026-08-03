@@ -1,3 +1,5 @@
+using System.Diagnostics.CodeAnalysis;
+
 namespace BuildingBlocks.MultiTenancy;
 
 /// <summary>
@@ -11,7 +13,7 @@ public interface ICurrentTenantContext
     /// <summary>Throws if no tenant has been set on this scope.</summary>
     TenantInfo Tenant { get; }
 
-    bool TryGet(out TenantInfo tenant);
+    bool TryGet([NotNullWhen(true)] out TenantInfo? tenant);
 }
 
 /// <summary>
@@ -38,11 +40,24 @@ public sealed class CurrentTenantContext : ICurrentTenantContext, ITenantContext
             "No tenant has been resolved for this scope. Ensure TenantResolverMiddleware " +
             "ran for this request, or use ITenantDbContextFactory for background work outside a request.");
 
-    public bool TryGet(out TenantInfo tenant)
+    public bool TryGet([NotNullWhen(true)] out TenantInfo? tenant)
     {
-        tenant = _tenant!;
+        tenant = _tenant;
         return _tenant is not null;
     }
 
-    public void Set(TenantInfo tenant) => _tenant = tenant;
+    public void Set(TenantInfo tenant)
+    {
+        // Write-once per scope: the middleware performs the claim cross-check
+        // before calling Set, so allowing a second Set would let later code
+        // silently repoint the request at a tenant that never passed that check.
+        if (_tenant is not null && _tenant.Id != tenant.Id)
+        {
+            throw new InvalidOperationException(
+                $"The tenant context for this scope is already set to '{_tenant.Key}' and cannot be " +
+                $"repointed to '{tenant.Key}'. A request resolves its tenant exactly once.");
+        }
+
+        _tenant = tenant;
+    }
 }

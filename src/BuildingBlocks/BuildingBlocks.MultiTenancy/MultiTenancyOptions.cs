@@ -31,6 +31,13 @@ public sealed class MultiTenancyOptions
     public string TenantClaimType { get; set; } = "tenant_id";
 
     /// <summary>
+    /// Regex a normalized (trimmed, lowercased) tenant key must fully match before
+    /// it is allowed to touch the store, the cache key space, or a log line.
+    /// Rejected keys answer 400 without any backend work.
+    /// </summary>
+    public string TenantKeyPattern { get; set; } = "^[a-z0-9][a-z0-9_-]{0,63}$";
+
+    /// <summary>
     /// Optional claim that, when present and valid, allows a SaaS operator to act on
     /// behalf of a tenant different from their own. Not implemented yet  -
     /// reserved here so the option shape does not need to change later.

@@ -182,7 +182,13 @@ public sealed class CachedTenantStore : ITenantStore
             Key = Key,
             Name = Name,
             PlanCode = PlanCode,
-            Status = Enum.Parse<TenantStatus>(Status),
+            // TryParse + JsonException keeps a drifted/renamed status inside the
+            // Deserialize catch above: the entry self-heals as a cache miss
+            // instead of throwing ArgumentException past it and 500ing the
+            // tenant until L2 expiry.
+            Status = Enum.TryParse<TenantStatus>(Status, ignoreCase: true, out var parsedStatus)
+                ? parsedStatus
+                : throw new JsonException($"Unknown TenantStatus '{Status}' in cached tenant payload."),
             Database = new TenantDatabaseDescriptor
             {
                 Host = DbHost,
@@ -190,8 +196,9 @@ public sealed class CachedTenantStore : ITenantStore
                 Database = DbName,
                 CredentialRef = CredentialRef,
             },
-            Features = Features.ToHashSet(),
-            Quotas = Quotas,
+            // Mirror EfCoreTenantStore: entitlement keys compare case-insensitively.
+            Features = Features.ToHashSet(StringComparer.OrdinalIgnoreCase),
+            Quotas = new Dictionary<string, int>(Quotas, StringComparer.OrdinalIgnoreCase),
         };
     }
 }
