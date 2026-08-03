@@ -18,28 +18,36 @@ public sealed class InvoicesController : ControllerBase
 
     private readonly BillingDbContext _db;
     private readonly IFeatureFlagService _featureFlags;
+    private readonly TimeProvider _timeProvider;
 
-    public InvoicesController(BillingDbContext db, IFeatureFlagService featureFlags)
+    public InvoicesController(BillingDbContext db, IFeatureFlagService featureFlags, TimeProvider timeProvider)
     {
         _db = db;
         _featureFlags = featureFlags;
+        _timeProvider = timeProvider;
     }
 
     [HttpGet]
-    public async Task<IActionResult> List(CancellationToken cancellationToken)
+    public async Task<IActionResult> List([FromQuery] PageRequest page, CancellationToken cancellationToken)
     {
-        var invoices = await _db.Invoices
+        // Paged and projected: the previous unbounded List() eagerly loaded every
+        // line item of every invoice a tenant had ever issued into memory.
+        var query = _db.Invoices.AsNoTracking().OrderByDescending(i => i.IssueDate).ThenBy(i => i.Id);
+        var total = await query.CountAsync(cancellationToken);
+        var invoices = await query
+            .Skip(page.Skip)
+            .Take(page.Take)
             .Include(i => i.LineItems)
-            .OrderByDescending(i => i.IssueDate)
             .ToListAsync(cancellationToken);
 
-        return Ok(invoices.Select(InvoiceDto.FromDomain));
+        return Ok(PagedResponse.Create(invoices.Select(InvoiceDto.FromDomain).ToList(), total, page));
     }
 
     [HttpGet("{id:guid}")]
     public async Task<IActionResult> GetById(Guid id, CancellationToken cancellationToken)
     {
         var invoice = await _db.Invoices
+            .AsNoTracking()
             .Include(i => i.LineItems)
             .FirstOrDefaultAsync(i => i.Id == id, cancellationToken);
 
@@ -51,46 +59,65 @@ public sealed class InvoicesController : ControllerBase
     {
         if (request.LineItems is null || request.LineItems.Count == 0)
         {
-            return BadRequest(new { error = "At least one line item is required." });
+            return this.Problem(StatusCodes.Status400BadRequest, "At least one line item is required.");
+        }
+
+        if (request.LineItems.Any(l => l.Quantity <= 0))
+        {
+            return this.Problem(StatusCodes.Status400BadRequest, "Every line item quantity must be greater than zero.");
+        }
+
+        if (!CurrencyCode.IsValid(request.Currency))
+        {
+            return this.Problem(StatusCodes.Status400BadRequest, "currency must be a 3-letter ISO 4217 code.");
+        }
+
+        if (request.DueDate < request.IssueDate)
+        {
+            return this.Problem(StatusCodes.Status400BadRequest, "dueDate cannot be earlier than issueDate.");
         }
 
         var customer = await _db.Customers.FirstOrDefaultAsync(c => c.Id == request.CustomerId, cancellationToken);
         if (customer is null)
         {
-            return BadRequest(new { error = $"Customer '{request.CustomerId}' not found." });
+            return this.Problem(StatusCodes.Status400BadRequest, $"Customer '{request.CustomerId}' not found.");
         }
 
-        // Enforce the plan's invoices.per_month quota before creating anything -
-        // counts invoices issued within the current calendar month only, distinct
-        // from the all-time sequential Number generated below.
-        var monthStart = new DateOnly(request.IssueDate.Year, request.IssueDate.Month, 1);
+        // Quota is counted over the CURRENT calendar month on the server clock,
+        // not the client-supplied IssueDate: attributing usage to a date the
+        // caller chooses let anyone backdate their way past the plan limit.
+        var today = DateOnly.FromDateTime(_timeProvider.GetUtcNow().UtcDateTime);
+        var monthStart = new DateOnly(today.Year, today.Month, 1);
         var monthEnd = monthStart.AddMonths(1);
-        var issuedThisMonth = await _db.Invoices
-            .CountAsync(i => i.IssueDate >= monthStart && i.IssueDate < monthEnd, cancellationToken);
 
-        try
-        {
-            _featureFlags.EnsureWithinQuota(InvoicesPerMonthQuotaKey, issuedThisMonth);
-        }
-        catch (QuotaExceededException ex)
-        {
-            return StatusCode(StatusCodes.Status403Forbidden, new
-            {
-                error = "Monthly invoice quota exceeded.",
-                quotaKey = ex.QuotaKey,
-                limit = ex.Limit,
-                currentUsage = ex.CurrentUsage,
-            });
-        }
+        // Serializable + a row-level count makes the check-then-insert atomic:
+        // concurrent creates can no longer both observe limit-1 and both commit.
+        await using var transaction = await _db.Database.BeginTransactionAsync(
+            System.Data.IsolationLevel.Serializable, cancellationToken);
+
+        var issuedThisMonth = await _db.Invoices
+            .CountAsync(i => i.CreatedAt >= monthStart.ToDateTime(TimeOnly.MinValue)
+                          && i.CreatedAt < monthEnd.ToDateTime(TimeOnly.MinValue), cancellationToken);
+
+        _featureFlags.EnsureWithinQuota(InvoicesPerMonthQuotaKey, issuedThisMonth);
 
         var productIds = request.LineItems.Select(l => l.ProductId).Distinct().ToList();
         var products = await _db.Products.Where(p => productIds.Contains(p.Id)).ToListAsync(cancellationToken);
         var productsById = products.ToDictionary(p => p.Id);
 
-        var missingProductId = productIds.FirstOrDefault(id => !productsById.ContainsKey(id));
-        if (missingProductId != Guid.Empty)
+        // Guid? rather than Guid.Empty as the sentinel: a request naming the
+        // all-zero product id previously slipped past this check and 500'd on
+        // the dictionary lookup below.
+        Guid? missingProductId = productIds.Cast<Guid?>().FirstOrDefault(id => !productsById.ContainsKey(id!.Value));
+        if (missingProductId is not null)
         {
-            return BadRequest(new { error = $"Product '{missingProductId}' not found." });
+            return this.Problem(StatusCodes.Status400BadRequest, $"Product '{missingProductId}' not found.");
+        }
+
+        var inactiveProduct = products.FirstOrDefault(p => !p.IsActive);
+        if (inactiveProduct is not null)
+        {
+            return this.Problem(StatusCodes.Status400BadRequest, $"Product '{inactiveProduct.Sku}' is not active.");
         }
 
         // Snapshot description/unitPrice/taxRate from the product NOW - later
@@ -104,7 +131,7 @@ public sealed class InvoicesController : ControllerBase
 
         var totals = InvoiceCalculator.Calculate(lineInputs);
 
-        var now = DateTimeOffset.UtcNow;
+        var now = _timeProvider.GetUtcNow();
         var invoice = new Invoice
         {
             Id = Guid.NewGuid(),
@@ -113,7 +140,7 @@ public sealed class InvoicesController : ControllerBase
             IssueDate = request.IssueDate,
             DueDate = request.DueDate,
             Status = InvoiceStatus.Draft,
-            Currency = request.Currency,
+            Currency = request.Currency.ToUpperInvariant(),
             Subtotal = totals.Subtotal,
             TaxTotal = totals.TaxTotal,
             Total = totals.Total,
@@ -141,8 +168,42 @@ public sealed class InvoicesController : ControllerBase
 
         _db.Invoices.Add(invoice);
         await _db.SaveChangesAsync(cancellationToken);
+        await transaction.CommitAsync(cancellationToken);
 
         return CreatedAtAction(nameof(GetById), new { id = invoice.Id }, InvoiceDto.FromDomain(invoice));
+    }
+
+    /// <summary>
+    /// Moves an invoice through its lifecycle (Draft -> Issued -> Paid, or Void
+    /// from either non-terminal state). Without this the InvoiceStatus enum was
+    /// modeled but unreachable: every invoice stayed Draft forever.
+    /// </summary>
+    [HttpPost("{id:guid}/status")]
+    public async Task<IActionResult> ChangeStatus(Guid id, ChangeInvoiceStatusRequest request, CancellationToken cancellationToken)
+    {
+        if (!Enum.TryParse<InvoiceStatus>(request.Status, ignoreCase: true, out var target))
+        {
+            return this.Problem(StatusCodes.Status400BadRequest,
+                $"Unknown status '{request.Status}'. Valid values: {string.Join(", ", Enum.GetNames<InvoiceStatus>())}.");
+        }
+
+        var invoice = await _db.Invoices.Include(i => i.LineItems).FirstOrDefaultAsync(i => i.Id == id, cancellationToken);
+        if (invoice is null)
+        {
+            return NotFound();
+        }
+
+        if (!InvoiceLifecycle.CanTransition(invoice.Status, target))
+        {
+            return this.Problem(StatusCodes.Status409Conflict,
+                $"An invoice cannot move from {invoice.Status} to {target}.");
+        }
+
+        invoice.Status = target;
+        invoice.UpdatedAt = _timeProvider.GetUtcNow();
+        await _db.SaveChangesAsync(cancellationToken);
+
+        return Ok(InvoiceDto.FromDomain(invoice));
     }
 
     [HttpDelete("{id:guid}")]
@@ -152,6 +213,15 @@ public sealed class InvoicesController : ControllerBase
         if (invoice is null)
         {
             return NotFound();
+        }
+
+        // Only drafts are erasable. Deleting an issued or paid invoice destroys
+        // a financial record and silently rewrites the tenant's audit history;
+        // the correct way to retire one of those is to Void it.
+        if (invoice.Status != InvoiceStatus.Draft)
+        {
+            return this.Problem(StatusCodes.Status409Conflict,
+                $"Only Draft invoices can be deleted; invoice '{invoice.Number}' is {invoice.Status}. Void it instead.");
         }
 
         _db.Invoices.Remove(invoice);
@@ -169,7 +239,8 @@ public sealed class InvoicesController : ControllerBase
     [RequiresFeature(ExportPdfFeatureKey, RequiredPlan = "pro")]
     public async Task<IActionResult> ExportPdf(Guid id, CancellationToken cancellationToken)
     {
-        var invoice = await _db.Invoices.Include(i => i.LineItems).FirstOrDefaultAsync(i => i.Id == id, cancellationToken);
+        var invoice = await _db.Invoices.AsNoTracking().Include(i => i.LineItems)
+            .FirstOrDefaultAsync(i => i.Id == id, cancellationToken);
         if (invoice is null)
         {
             return NotFound();
@@ -180,11 +251,22 @@ public sealed class InvoicesController : ControllerBase
 
     private async Task<string> GenerateInvoiceNumberAsync(CancellationToken cancellationToken)
     {
-        // Sequential per-tenant numbering: since each tenant's database is
-        // isolated, no cross-tenant coordination is needed and there is no
-        // contention between tenants - a concrete benefit of Database per Tenant,
-        // see SDD section 5.2.
-        var count = await _db.Invoices.CountAsync(cancellationToken);
-        return $"INV-{count + 1:D6}";
+        // A database sequence, not COUNT(*)+1. Counting was wrong twice over:
+        // two concurrent creates read the same count and produced the same
+        // number (unique-index violation -> 500), and after any delete the
+        // count went backwards so the NEXT create deterministically collided
+        // with an existing number - a tenant could permanently break invoice
+        // creation just by deleting one invoice.
+        //
+        // Sequential per-tenant numbering stays trivial because each tenant's
+        // database is isolated, so the sequence needs no cross-tenant
+        // coordination - a concrete benefit of Database per Tenant, see SDD
+        // section 5.2. Numbers may have gaps (rolled-back transactions); live
+        // duplicates are the thing that must never happen.
+        var next = await _db.Database
+            .SqlQuery<long>($"SELECT nextval('invoice_number_seq')")
+            .SingleAsync(cancellationToken);
+
+        return $"INV-{next:D6}";
     }
 }

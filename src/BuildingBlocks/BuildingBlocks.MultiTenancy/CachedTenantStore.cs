@@ -27,7 +27,7 @@ namespace BuildingBlocks.MultiTenancy;
 /// TenantCacheInvalidationListener - a singleton started with the host - owns the
 /// one process-wide subscription instead.
 /// </summary>
-public sealed class CachedTenantStore : ITenantStore
+public sealed class CachedTenantStore : ITenantStore, ITenantCacheControl
 {
     private static readonly JsonSerializerOptions SerializerOptions = new()
     {
@@ -67,7 +67,12 @@ public sealed class CachedTenantStore : ITenantStore
             return l1Hit;
         }
 
-        var l2Bytes = await _l2.GetAsync(L2Key(normalizedKey), cancellationToken);
+        // L2 is an optimization, never an availability dependency: a Redis
+        // outage must degrade this to "resolve from the catalog", which is what
+        // the system does when Redis is not configured at all. Letting the
+        // exception escape turned an optional cache into a fleet-wide outage
+        // for every tenant.
+        var l2Bytes = await TryGetFromL2Async(normalizedKey, cancellationToken);
         if (l2Bytes is not null)
         {
             var fromL2 = Deserialize(l2Bytes);
@@ -84,9 +89,34 @@ public sealed class CachedTenantStore : ITenantStore
             return null;
         }
 
-        await StoreInL2Async(normalizedKey, fromStore, cancellationToken);
+        await TryStoreInL2Async(normalizedKey, fromStore, cancellationToken);
         StoreInL1(l1CacheKey, fromStore);
         return fromStore;
+    }
+
+    private async Task<byte[]?> TryGetFromL2Async(string normalizedKey, CancellationToken cancellationToken)
+    {
+        try
+        {
+            return await _l2.GetAsync(L2Key(normalizedKey), cancellationToken);
+        }
+        catch (Exception ex) when (ex is not OperationCanceledException)
+        {
+            _logger.LogWarning(ex, "L2 tenant cache read failed; falling through to the catalog.");
+            return null;
+        }
+    }
+
+    private async Task TryStoreInL2Async(string normalizedKey, TenantInfo tenant, CancellationToken cancellationToken)
+    {
+        try
+        {
+            await StoreInL2Async(normalizedKey, tenant, cancellationToken);
+        }
+        catch (Exception ex) when (ex is not OperationCanceledException)
+        {
+            _logger.LogWarning(ex, "L2 tenant cache write failed; the lookup still succeeded from the catalog.");
+        }
     }
 
     public Task<IReadOnlyList<TenantInfo>> ListAsync(TenantStatus? status = null, CancellationToken cancellationToken = default)
@@ -98,14 +128,24 @@ public sealed class CachedTenantStore : ITenantStore
     public async Task InvalidateAsync(string tenantKey, CancellationToken cancellationToken = default)
     {
         var normalizedKey = tenantKey.Trim().ToLowerInvariant();
-        await EvictLocalAsync(normalizedKey, cancellationToken);
-        await _invalidator.PublishInvalidationAsync(normalizedKey, cancellationToken);
-    }
 
-    private async Task EvictLocalAsync(string normalizedKey, CancellationToken cancellationToken)
-    {
+        // Local eviction must happen even if Redis is unreachable - this instance
+        // can at least stop serving the stale entry itself, and the L1/L2 TTLs
+        // remain the backstop for the rest of the fleet.
         _l1.Remove(L1Key(normalizedKey));
-        await _l2.RemoveAsync(L2Key(normalizedKey), cancellationToken);
+
+        try
+        {
+            await _l2.RemoveAsync(L2Key(normalizedKey), cancellationToken);
+            await _invalidator.PublishInvalidationAsync(normalizedKey, cancellationToken);
+        }
+        catch (Exception ex) when (ex is not OperationCanceledException)
+        {
+            _logger.LogError(ex,
+                "Failed to propagate invalidation for tenant '{TenantKey}'. This instance evicted its " +
+                "local entry; other instances will serve stale metadata until their TTL expires.",
+                normalizedKey);
+        }
     }
 
     private void StoreInL1(string l1CacheKey, TenantInfo tenant)

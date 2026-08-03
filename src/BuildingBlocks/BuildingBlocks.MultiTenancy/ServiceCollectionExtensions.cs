@@ -37,6 +37,11 @@ public static class ServiceCollectionExtensions
 
         services.AddScoped<IFeatureFlagService, PlanFeatureFlagService>();
 
+        // Overwritten by AddTenantCaching() when caching is configured; without
+        // it, tenant-mutating code can still resolve ITenantCacheControl and get
+        // a harmless no-op rather than having to branch on whether Redis exists.
+        services.AddScoped<ITenantCacheControl, NullTenantCacheControl>();
+
         return services;
     }
 
@@ -56,6 +61,12 @@ public static class ServiceCollectionExtensions
         services.AddMemoryCache();
         services.Decorate<ITenantStore, CachedTenantStore>();
         services.AddHostedService<TenantCacheInvalidationListener>();
+
+        // Gives tenant-mutating code (suspend, plan change, credential rotation)
+        // a way to invalidate without depending on the concrete decorator.
+        services.AddScoped<ITenantCacheControl>(sp =>
+            sp.GetRequiredService<ITenantStore>() as ITenantCacheControl
+            ?? new NullTenantCacheControl());
         return services;
     }
 

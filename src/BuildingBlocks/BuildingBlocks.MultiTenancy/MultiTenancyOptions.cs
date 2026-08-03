@@ -17,8 +17,13 @@ public sealed class MultiTenancyOptions
     /// <summary>Base domain used to strip the subdomain, e.g. "saas.com" for "acme.saas.com".</summary>
     public string? BaseDomain { get; set; }
 
-    /// <summary>Request paths exempt from tenant resolution (health checks, OpenAPI, dev token issuance).</summary>
-    public string[] ExemptPaths { get; set; } = ["/health", "/openapi", "/api/dev/token"];
+    /// <summary>
+    /// Request paths exempt from tenant resolution (health checks, OpenAPI, dev
+    /// token issuance, and the operator admin API which acts ON tenants rather
+    /// than within one). Exempt paths carry no tenant context, so anything
+    /// listed here must carry its own authorization.
+    /// </summary>
+    public string[] ExemptPaths { get; set; } = ["/health", "/openapi", "/api/dev/token", "/api/admin"];
 
     /// <summary>
     /// When true, the resolver middleware requires the JWT's tenant_id claim to match

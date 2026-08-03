@@ -40,6 +40,7 @@ if (string.IsNullOrWhiteSpace(catalogConnectionString))
 builder.Services.AddDbContext<CatalogDbContext>(options =>
     options.UseNpgsql(catalogConnectionString, npg => npg.MigrationsHistoryTable("__EFMigrationsHistory")));
 builder.Services.AddScoped<ITenantStore, EfCoreTenantStore>();
+builder.Services.AddScoped<TenantLifecycleService>();
 
 // --- Multi-tenancy building blocks ---
 builder.Services.AddMultiTenancy(builder.Configuration);
@@ -168,9 +169,13 @@ builder.Services.AddRateLimiter(options =>
 });
 
 // --- Resilience and observability ---
+// Order matters: the tenant-availability handler runs first so a real database
+// outage maps to 503 before the persistence handler considers it.
 builder.Services.AddExceptionHandler<TenantUnavailableExceptionHandler>();
 builder.Services.AddExceptionHandler<PlanEntitlementExceptionHandler>();
+builder.Services.AddExceptionHandler<PersistenceExceptionHandler>();
 builder.Services.AddProblemDetails();
+builder.Services.AddSingleton(TimeProvider.System);
 
 // /health/live: process is up, no dependency checks - a tenant DB outage must
 // never affect this, so it stays intentionally empty of DB checks.

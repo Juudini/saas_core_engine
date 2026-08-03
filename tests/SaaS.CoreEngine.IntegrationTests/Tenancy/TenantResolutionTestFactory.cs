@@ -1,4 +1,5 @@
 using BuildingBlocks.MultiTenancy;
+using Catalog.Admin;
 using Catalog.Admin.Infrastructure;
 using Microsoft.AspNetCore.Hosting;
 using Microsoft.AspNetCore.Mvc.Testing;
@@ -32,6 +33,10 @@ internal sealed class TenantResolutionTestFactory : WebApplicationFactory<Progra
         {
             services.RemoveAll<CatalogDbContext>();
             services.RemoveAll<DbContextOptions<CatalogDbContext>>();
+            // TenantLifecycleService writes to the catalog, which this factory
+            // deliberately does not provide; leaving it registered fails DI
+            // scope validation at host build.
+            services.RemoveAll<TenantLifecycleService>();
             services.RemoveAll<ITenantStore>();
             services.AddSingleton<ITenantStore>(TenantStore);
         });
