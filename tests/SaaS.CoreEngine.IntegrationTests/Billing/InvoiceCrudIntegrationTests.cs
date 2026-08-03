@@ -159,6 +159,184 @@ public sealed class InvoiceCrudIntegrationTests : IAsyncLifetime
         invoice.GetProperty("lineItems").GetArrayLength().Should().Be(1);
     }
 
+    [Fact]
+    public async Task Deleting_A_Draft_Then_Creating_Another_Does_Not_Reuse_Its_Number()
+    {
+        // Regression: numbers came from COUNT(*)+1, so deleting an invoice made
+        // the count go backwards and the NEXT create collided with an existing
+        // number - a tenant could permanently break invoice creation by deleting
+        // a single invoice. A sequence never re-issues.
+        var token = await IssueTokenAsync("acme");
+        var (customerId, productId) = await SeedCustomerAndProductAsync(token, "DEL-001", "DEL-SKU");
+
+        var first = await CreateInvoiceAsync(token, customerId, productId);
+        first.StatusCode.Should().Be(HttpStatusCode.Created);
+        var firstInvoice = await first.Content.ReadFromJsonAsync<JsonElement>();
+        var firstId = firstInvoice.GetProperty("id").GetGuid();
+        var firstNumber = firstInvoice.GetProperty("number").GetString();
+
+        var second = await CreateInvoiceAsync(token, customerId, productId);
+        second.StatusCode.Should().Be(HttpStatusCode.Created);
+        var secondNumber = (await second.Content.ReadFromJsonAsync<JsonElement>()).GetProperty("number").GetString();
+
+        (await SendAuthenticatedAsync(HttpMethod.Delete, $"/api/invoices/{firstId}", token))
+            .StatusCode.Should().Be(HttpStatusCode.NoContent);
+
+        var third = await CreateInvoiceAsync(token, customerId, productId);
+        third.StatusCode.Should().Be(HttpStatusCode.Created,
+            "creating after a delete must not collide with an existing invoice number");
+        var thirdNumber = (await third.Content.ReadFromJsonAsync<JsonElement>()).GetProperty("number").GetString();
+
+        new[] { firstNumber, secondNumber, thirdNumber }.Should().OnlyHaveUniqueItems();
+    }
+
+    [Fact]
+    public async Task Concurrent_Creates_Produce_Distinct_Invoice_Numbers()
+    {
+        // The other half of the COUNT(*)+1 bug: concurrent creates read the same
+        // count and produced the same number, hitting the unique index as a 500.
+        var token = await IssueTokenAsync("acme");
+        var (customerId, productId) = await SeedCustomerAndProductAsync(token, "CONC-001", "CONC-SKU");
+
+        var responses = await Task.WhenAll(
+            Enumerable.Range(0, 8).Select(_ => CreateInvoiceAsync(token, customerId, productId)));
+
+        responses.Should().OnlyContain(r => r.StatusCode == HttpStatusCode.Created);
+
+        var numbers = new List<string>();
+        foreach (var response in responses)
+        {
+            numbers.Add((await response.Content.ReadFromJsonAsync<JsonElement>()).GetProperty("number").GetString()!);
+        }
+
+        numbers.Should().OnlyHaveUniqueItems();
+    }
+
+    [Fact]
+    public async Task Duplicate_Customer_TaxId_Is_A_Conflict_Not_A_Server_Error()
+    {
+        var token = await IssueTokenAsync("acme");
+        var payload = new { name = "Dup Co", taxId = "DUP-TAX-1", email = "dup@example.com" };
+
+        (await SendAuthenticatedAsync(HttpMethod.Post, "/api/customers", token, payload))
+            .StatusCode.Should().Be(HttpStatusCode.Created);
+
+        var duplicate = await SendAuthenticatedAsync(HttpMethod.Post, "/api/customers", token, payload);
+
+        duplicate.StatusCode.Should().Be(HttpStatusCode.Conflict,
+            "a unique-constraint violation is a client conflict, not an unhandled 500");
+    }
+
+    [Fact]
+    public async Task Issued_Invoices_Cannot_Be_Deleted_But_Can_Be_Voided()
+    {
+        var token = await IssueTokenAsync("acme");
+        var (customerId, productId) = await SeedCustomerAndProductAsync(token, "LIFE-001", "LIFE-SKU");
+
+        var created = await CreateInvoiceAsync(token, customerId, productId);
+        var invoiceId = (await created.Content.ReadFromJsonAsync<JsonElement>()).GetProperty("id").GetGuid();
+
+        var issued = await SendAuthenticatedAsync(
+            HttpMethod.Post, $"/api/invoices/{invoiceId}/status", token, new { status = "Issued" });
+        issued.StatusCode.Should().Be(HttpStatusCode.OK);
+
+        var delete = await SendAuthenticatedAsync(HttpMethod.Delete, $"/api/invoices/{invoiceId}", token);
+        delete.StatusCode.Should().Be(HttpStatusCode.Conflict,
+            "deleting an issued invoice destroys a financial record");
+
+        var backToDraft = await SendAuthenticatedAsync(
+            HttpMethod.Post, $"/api/invoices/{invoiceId}/status", token, new { status = "Draft" });
+        backToDraft.StatusCode.Should().Be(HttpStatusCode.Conflict, "Issued -> Draft is not a legal transition");
+
+        var voided = await SendAuthenticatedAsync(
+            HttpMethod.Post, $"/api/invoices/{invoiceId}/status", token, new { status = "Void" });
+        voided.StatusCode.Should().Be(HttpStatusCode.OK);
+    }
+
+    [Fact]
+    public async Task Invalid_Invoice_Payloads_Are_Rejected_With_400()
+    {
+        var token = await IssueTokenAsync("acme");
+        var (customerId, productId) = await SeedCustomerAndProductAsync(token, "VAL-001", "VAL-SKU");
+
+        // Unknown product id (all-zero) previously slipped past the missing-product
+        // check because Guid.Empty doubled as the "nothing missing" sentinel.
+        var unknownProduct = await SendAuthenticatedAsync(HttpMethod.Post, "/api/invoices", token, new
+        {
+            customerId,
+            issueDate = "2026-07-30",
+            dueDate = "2026-08-29",
+            currency = "USD",
+            lineItems = new[] { new { productId = Guid.Empty, quantity = 1m } },
+        });
+        unknownProduct.StatusCode.Should().Be(HttpStatusCode.BadRequest);
+
+        var badCurrency = await SendAuthenticatedAsync(HttpMethod.Post, "/api/invoices", token, new
+        {
+            customerId,
+            issueDate = "2026-07-30",
+            dueDate = "2026-08-29",
+            currency = "DOLLARS",
+            lineItems = new[] { new { productId, quantity = 1m } },
+        });
+        badCurrency.StatusCode.Should().Be(HttpStatusCode.BadRequest);
+
+        var badQuantity = await SendAuthenticatedAsync(HttpMethod.Post, "/api/invoices", token, new
+        {
+            customerId,
+            issueDate = "2026-07-30",
+            dueDate = "2026-08-29",
+            currency = "USD",
+            lineItems = new[] { new { productId, quantity = 0m } },
+        });
+        badQuantity.StatusCode.Should().Be(HttpStatusCode.BadRequest);
+
+        var backwardsDates = await SendAuthenticatedAsync(HttpMethod.Post, "/api/invoices", token, new
+        {
+            customerId,
+            issueDate = "2026-08-29",
+            dueDate = "2026-07-30",
+            currency = "USD",
+            lineItems = new[] { new { productId, quantity = 1m } },
+        });
+        backwardsDates.StatusCode.Should().Be(HttpStatusCode.BadRequest);
+    }
+
+    private async Task<(Guid CustomerId, Guid ProductId)> SeedCustomerAndProductAsync(string token, string taxId, string sku)
+    {
+        var customerResponse = await SendAuthenticatedAsync(HttpMethod.Post, "/api/customers", token, new
+        {
+            name = $"Customer {taxId}",
+            taxId,
+            email = $"{taxId.ToLowerInvariant()}@example.com",
+        });
+        customerResponse.StatusCode.Should().Be(HttpStatusCode.Created);
+        var customerId = (await customerResponse.Content.ReadFromJsonAsync<JsonElement>()).GetProperty("id").GetGuid();
+
+        var productResponse = await SendAuthenticatedAsync(HttpMethod.Post, "/api/products", token, new
+        {
+            sku,
+            name = $"Product {sku}",
+            unitPrice = 10.00m,
+            currency = "USD",
+            taxRate = 0.21m,
+        });
+        productResponse.StatusCode.Should().Be(HttpStatusCode.Created);
+        var productId = (await productResponse.Content.ReadFromJsonAsync<JsonElement>()).GetProperty("id").GetGuid();
+
+        return (customerId, productId);
+    }
+
+    private Task<HttpResponseMessage> CreateInvoiceAsync(string token, Guid customerId, Guid productId) =>
+        SendAuthenticatedAsync(HttpMethod.Post, "/api/invoices", token, new
+        {
+            customerId,
+            issueDate = "2026-07-30",
+            dueDate = "2026-08-29",
+            currency = "USD",
+            lineItems = new[] { new { productId, quantity = 1m } },
+        });
+
     /// <summary>Fake ITenantStore that routes the "acme" tenant at the Testcontainers connection details.</summary>
     private sealed class BillingTestTenantStore : ITenantStore
     {

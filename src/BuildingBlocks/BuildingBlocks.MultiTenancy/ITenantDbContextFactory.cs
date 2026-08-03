@@ -16,21 +16,26 @@ public interface ITenantDbContextFactory<TContext> where TContext : DbContext
 
 /// <summary>
 /// Default ITenantDbContextFactory implementation. Builds DbContextOptions using
-/// the same ITenantDataSourceProvider and naming convention as the Scoped
-/// registration, so a context built here behaves identically to one resolved
-/// during a request.
+/// the same ITenantDataSourceProvider AND the same resilience interceptor as the
+/// Scoped registration, so a context built here really does behave identically
+/// to one resolved during a request - including feeding the tenant's circuit
+/// breaker. Because there is no ambient tenant off-request, the interceptor is
+/// handed a StaticTenantContext over the explicitly passed tenant.
 /// </summary>
 public sealed class TenantDbContextFactory<TContext> : ITenantDbContextFactory<TContext>
     where TContext : DbContext
 {
     private readonly ITenantDataSourceProvider _dataSourceProvider;
+    private readonly ITenantResiliencePipelineProvider _pipelineProvider;
     private readonly Func<DbContextOptions<TContext>, TContext> _contextFactory;
 
     public TenantDbContextFactory(
         ITenantDataSourceProvider dataSourceProvider,
+        ITenantResiliencePipelineProvider pipelineProvider,
         Func<DbContextOptions<TContext>, TContext> contextFactory)
     {
         _dataSourceProvider = dataSourceProvider;
+        _pipelineProvider = pipelineProvider;
         _contextFactory = contextFactory;
     }
 
@@ -40,6 +45,9 @@ public sealed class TenantDbContextFactory<TContext> : ITenantDbContextFactory<T
 
         var optionsBuilder = new DbContextOptionsBuilder<TContext>();
         optionsBuilder.UseNpgsql(dataSource, npg => npg.MigrationsHistoryTable("__EFMigrationsHistory"));
+        optionsBuilder.AddInterceptors(new TenantResilienceConnectionInterceptor(
+            _pipelineProvider,
+            new StaticTenantContext(tenant)));
 
         var context = _contextFactory(optionsBuilder.Options);
         return Task.FromResult(context);

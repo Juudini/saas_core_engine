@@ -38,7 +38,15 @@ if (string.IsNullOrWhiteSpace(catalogConnectionString))
 }
 
 builder.Services.AddDbContext<CatalogDbContext>(options =>
-    options.UseNpgsql(catalogConnectionString, npg => npg.MigrationsHistoryTable("__EFMigrationsHistory")));
+    options.UseNpgsql(catalogConnectionString, npg =>
+    {
+        npg.MigrationsHistoryTable("__EFMigrationsHistory");
+        // The catalog is on every request's hot path (tenant resolution), so a
+        // brief transient blip - a failover, a dropped connection - should be
+        // retried rather than surfaced as a failed request for every tenant.
+        npg.EnableRetryOnFailure(maxRetryCount: 3, maxRetryDelay: TimeSpan.FromSeconds(2), errorCodesToAdd: null);
+        npg.CommandTimeout(5);
+    }));
 builder.Services.AddScoped<ITenantStore, EfCoreTenantStore>();
 builder.Services.AddScoped<TenantLifecycleService>();
 

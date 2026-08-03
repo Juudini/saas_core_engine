@@ -27,6 +27,32 @@ public interface ITenantContextSetter
 }
 
 /// <summary>
+/// Fixed tenant context for work outside an HTTP request (Tools.DbMigrator,
+/// background jobs), where the tenant is passed explicitly rather than resolved
+/// from the request. Lets components that expect an ambient tenant - notably
+/// TenantResilienceConnectionInterceptor - work identically off-request.
+/// </summary>
+public sealed class StaticTenantContext : ICurrentTenantContext
+{
+    private readonly TenantInfo _tenant;
+
+    public StaticTenantContext(TenantInfo tenant)
+    {
+        _tenant = tenant;
+    }
+
+    public bool HasTenant => true;
+
+    public TenantInfo Tenant => _tenant;
+
+    public bool TryGet([NotNullWhen(true)] out TenantInfo? tenant)
+    {
+        tenant = _tenant;
+        return true;
+    }
+}
+
+/// <summary>
 /// Scoped implementation of the tenant context. One instance per HTTP request.
 /// </summary>
 public sealed class CurrentTenantContext : ICurrentTenantContext, ITenantContextSetter

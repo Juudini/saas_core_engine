@@ -110,9 +110,23 @@ public static class ServiceCollectionExtensions
         services.AddSingleton(typeof(ITenantDbContextFactory<TContext>), sp =>
         {
             var dataSourceProvider = sp.GetRequiredService<ITenantDataSourceProvider>();
+            var pipelineProvider = sp.GetRequiredService<ITenantResiliencePipelineProvider>();
+
+            // TContext must expose a public ctor taking DbContextOptions<TContext>
+            // - the standard EF pattern, and the same shape AddDbContext requires.
+            // Failing here with the reason beats a bare MissingMethodException at
+            // first use, hours later, in a background job.
+            if (typeof(TContext).GetConstructor([typeof(DbContextOptions<TContext>)]) is null)
+            {
+                throw new InvalidOperationException(
+                    $"{typeof(TContext).Name} must declare a public constructor taking " +
+                    $"DbContextOptions<{typeof(TContext).Name}> to be usable with " +
+                    $"ITenantDbContextFactory<{typeof(TContext).Name}>.");
+            }
+
             TContext ContextFactory(DbContextOptions<TContext> options) =>
                 (TContext)Activator.CreateInstance(typeof(TContext), options)!;
-            return new TenantDbContextFactory<TContext>(dataSourceProvider, ContextFactory);
+            return new TenantDbContextFactory<TContext>(dataSourceProvider, pipelineProvider, ContextFactory);
         });
 
         return services;
@@ -131,8 +145,19 @@ public static class ServiceCollectionExtensions
             typeof(TService),
             sp =>
             {
-                var inner = (TService)(descriptor.ImplementationFactory?.Invoke(sp)
-                    ?? ActivatorUtilities.CreateInstance(sp, descriptor.ImplementationType!));
+                // All three registration shapes must be handled. Only checking
+                // factory-then-type threw a NullReferenceException for an
+                // instance registration - the shape test hosts use most
+                // (services.AddSingleton<ITenantStore>(fakeStore)), so enabling
+                // caching in a test host crashed at first resolution.
+                var inner = descriptor switch
+                {
+                    { ImplementationInstance: { } instance } => (TService)instance,
+                    { ImplementationFactory: { } factory } => (TService)factory(sp),
+                    { ImplementationType: { } type } => (TService)ActivatorUtilities.CreateInstance(sp, type),
+                    _ => throw new InvalidOperationException(
+                        $"Registration for {typeof(TService).Name} has no instance, factory, or implementation type to decorate."),
+                };
 
                 return ActivatorUtilities.CreateInstance<TDecorator>(sp, inner);
             },

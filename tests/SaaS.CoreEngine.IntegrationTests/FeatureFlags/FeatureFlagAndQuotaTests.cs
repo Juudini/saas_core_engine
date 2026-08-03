@@ -228,6 +228,65 @@ public sealed class FeatureFlagAndQuotaTests : IAsyncLifetime
         response.StatusCode.Should().Be(HttpStatusCode.Created);
     }
 
+    [Fact]
+    public async Task Quota_Cannot_Be_Bypassed_By_Backdating_The_Issue_Date()
+    {
+        // Regression: usage was counted over the month of the CLIENT-SUPPLIED
+        // IssueDate, so a caller who had exhausted the current month simply sent
+        // a different month and kept creating. Usage is now attributed to the
+        // server clock, so no IssueDate can dodge it.
+        var (customerId, productId) = await SeedCustomerAndProductAsync("acme");
+
+        await CreateInvoiceAsync("acme", customerId, productId, new DateOnly(2026, 8, 5));
+        await CreateInvoiceAsync("acme", customerId, productId, new DateOnly(2026, 8, 5));
+
+        var backdated = await SendAuthenticatedAsync(HttpMethod.Post, "/api/invoices", "acme", new
+        {
+            customerId,
+            issueDate = "2019-01-15",
+            dueDate = "2019-02-15",
+            currency = "USD",
+            lineItems = new[] { new { productId, quantity = 1m } },
+        });
+
+        backdated.StatusCode.Should().Be(HttpStatusCode.Forbidden);
+
+        var futureDated = await SendAuthenticatedAsync(HttpMethod.Post, "/api/invoices", "acme", new
+        {
+            customerId,
+            issueDate = "2031-12-15",
+            dueDate = "2032-01-15",
+            currency = "USD",
+            lineItems = new[] { new { productId, quantity = 1m } },
+        });
+
+        futureDated.StatusCode.Should().Be(HttpStatusCode.Forbidden);
+    }
+
+    [Fact]
+    public async Task Concurrent_Creates_Cannot_Exceed_The_Monthly_Quota()
+    {
+        // Regression: the quota check was check-then-act, so N concurrent
+        // requests could all observe limit-1 and all commit.
+        var (customerId, productId) = await SeedCustomerAndProductAsync("acme");
+
+        var attempts = await Task.WhenAll(Enumerable.Range(0, 6).Select(_ =>
+            SendAuthenticatedAsync(HttpMethod.Post, "/api/invoices", "acme", new
+            {
+                customerId,
+                issueDate = "2026-08-05",
+                dueDate = "2026-09-05",
+                currency = "USD",
+                lineItems = new[] { new { productId, quantity = 1m } },
+            })));
+
+        // acme's quota here is 2/month. Serialization failures are legitimate
+        // outcomes of the serializable transaction, so the assertion is the
+        // invariant that matters: never MORE than the limit.
+        attempts.Count(r => r.StatusCode == HttpStatusCode.Created)
+            .Should().BeLessThanOrEqualTo(2, "the plan quota must hold under concurrency");
+    }
+
     /// <summary>Fake ITenantStore giving "acme" a Starter entitlement set and "globex" a Pro one.</summary>
     private sealed class PlanAwareTestTenantStore : ITenantStore
     {
