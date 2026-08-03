@@ -52,7 +52,9 @@ public sealed class PooledTenantDataSourceProvider : ITenantDataSourceProvider, 
     {
         var builder = _credentialProvider.Build(tenant.Database);
         builder.MaxPoolSize = _options.MaxPoolSizePerTenant;
-        builder.Timeout = 3; // aggressive connection timeout - a slow failure is worse than a fast one, see SDD section 6.
+        // Aggressive connection timeout by default - a slow failure is worse than
+        // a fast one, see SDD section 6.
+        builder.Timeout = _options.ConnectionTimeoutSeconds;
 
         return new NpgsqlDataSourceBuilder(builder.ConnectionString).Build();
     }

@@ -43,4 +43,32 @@ public sealed class MultiTenancyOptions
 
     /// <summary>Upper bound on pooled connections per tenant - the bulkhead described in SDD section 6.</summary>
     public int MaxPoolSizePerTenant { get; set; } = 20;
+
+    /// <summary>
+    /// Npgsql connection-establishment timeout in seconds for every tenant data
+    /// source. Kept aggressive by default: a slow connection failure is worse
+    /// than a fast one - see SDD section 6.
+    /// </summary>
+    public int ConnectionTimeoutSeconds { get; set; } = 3;
+
+    /// <summary>Per-tenant Polly pipeline settings (timeout + circuit breaker) - see SDD section 8.</summary>
+    public TenantResilienceOptions Resilience { get; set; } = new();
+}
+
+/// <summary>
+/// Tuning knobs for the per-tenant resilience pipeline. Defaults match the values
+/// documented in SDD section 8; bind overrides under "MultiTenancy:Resilience".
+/// </summary>
+public sealed class TenantResilienceOptions
+{
+    /// <summary>Wall-clock bound on a single connection-open attempt.</summary>
+    public TimeSpan AttemptTimeout { get; set; } = TimeSpan.FromSeconds(3);
+
+    public double FailureRatio { get; set; } = 0.5;
+
+    public int MinimumThroughput { get; set; } = 4;
+
+    public TimeSpan SamplingDuration { get; set; } = TimeSpan.FromSeconds(30);
+
+    public TimeSpan BreakDuration { get; set; } = TimeSpan.FromSeconds(15);
 }
