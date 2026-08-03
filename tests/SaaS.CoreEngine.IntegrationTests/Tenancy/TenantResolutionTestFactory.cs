@@ -15,7 +15,7 @@ namespace SaaS.CoreEngine.IntegrationTests.Tenancy;
 /// to a real Postgres instance) with an in-memory FakeTenantStore seeded with
 /// known tenants, so the middleware pipeline can be exercised without Docker.
 /// </summary>
-internal sealed class TenantResolutionTestFactory : WebApplicationFactory<Program>
+internal class TenantResolutionTestFactory : WebApplicationFactory<Program>
 {
     public FakeTenantStore TenantStore { get; } = new FakeTenantStore()
         .Add(FakeTenantStore.CreateSample("acme"))
