@@ -107,4 +107,70 @@ public sealed class PooledTenantDataSourceProviderTests
 
         act.Should().Throw<InvalidOperationException>().WithMessage("*allowlist*");
     }
+
+    [Fact]
+    public void Suspicious_Database_Name_Is_Rejected_Before_A_Connection_String_Is_Built()
+    {
+        using var sut = CreateSut();
+        var tenantWithBadDbName = CreateTenant("evil", "tenant_evil;Options=-c whatever");
+
+        var act = () => sut.Get(tenantWithBadDbName);
+
+        act.Should().Throw<InvalidOperationException>().WithMessage("*DatabaseNamePattern*");
+    }
+
+    [Fact]
+    public void Descriptor_Change_Swaps_In_A_Fresh_Data_Source()
+    {
+        // Credential rotation / database move: same TenantId, new coordinates in
+        // the catalog. Before the descriptor comparison existed, the first
+        // request's coordinates were frozen for the process lifetime.
+        using var sut = CreateSut();
+        var acme = CreateTenant("acme", "tenant_acme");
+        var before = sut.Get(acme);
+
+        var moved = acme with
+        {
+            Database = acme.Database with { Database = "tenant_acme_v2" },
+        };
+        var after = sut.Get(moved);
+
+        after.Should().NotBeSameAs(before);
+        after.ConnectionString.Should().Contain("tenant_acme_v2");
+        sut.Get(moved).Should().BeSameAs(after, "the swapped-in source is cached like any other");
+    }
+
+    [Fact]
+    public void Evicted_Tenant_Gets_A_Fresh_Data_Source_On_Next_Lookup()
+    {
+        using var sut = CreateSut();
+        var acme = CreateTenant("acme", "tenant_acme");
+        var before = sut.Get(acme);
+
+        sut.Evict(acme.Id);
+
+        sut.Get(acme).Should().NotBeSameAs(before);
+    }
+
+    [Fact]
+    public async Task Concurrent_First_Lookups_Build_Exactly_One_Data_Source()
+    {
+        // A bare GetOrAdd(factory) can run the factory on several threads and
+        // keep one result - every loser would be a fully constructed, undisposed
+        // connection pool. The Lazy entry guarantees a single construction.
+        using var sut = CreateSut();
+        var acme = CreateTenant("acme", "tenant_acme");
+        using var startGate = new ManualResetEventSlim(false);
+
+        var lookups = Enumerable.Range(0, 32).Select(_ => Task.Run(() =>
+        {
+            startGate.Wait();
+            return sut.Get(acme);
+        })).ToArray();
+
+        startGate.Set();
+        var sources = await Task.WhenAll(lookups);
+
+        sources.Distinct().Should().HaveCount(1);
+    }
 }

@@ -39,6 +39,16 @@ public sealed class TenantCredentialOptions
     /// </summary>
     public string[] AllowedHosts { get; set; } = ["localhost"];
 
+    /// <summary>
+    /// Regex a descriptor's Database name must fully match before a connection
+    /// string is built - the same defense-in-depth as AllowedHosts, for the other
+    /// catalog-sourced coordinate. The default admits conventional Postgres
+    /// names (lowercase letters, digits, underscore, max identifier length) and
+    /// rejects anything that could smuggle quoting or option syntax through a
+    /// tampered catalog row.
+    /// </summary>
+    public string DatabaseNamePattern { get; set; } = "^[a-z0-9_]{1,63}$";
+
     public sealed class CredentialEntry
     {
         public required string Username { get; set; }

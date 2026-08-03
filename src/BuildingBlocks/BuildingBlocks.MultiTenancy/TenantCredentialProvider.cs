@@ -1,3 +1,4 @@
+using System.Text.RegularExpressions;
 using Microsoft.Extensions.Options;
 using Npgsql;
 
@@ -6,15 +7,21 @@ namespace BuildingBlocks.MultiTenancy;
 /// <summary>
 /// Default ITenantCredentialProvider: looks up the username/password for a
 /// descriptor's CredentialRef in TenantCredentialOptions, and rejects any host
-/// not present in the configured allowlist before building the connection string.
+/// not present in the configured allowlist (and any database name outside the
+/// configured pattern) before building the connection string.
 /// </summary>
 public sealed class TenantCredentialProvider : ITenantCredentialProvider
 {
     private readonly TenantCredentialOptions _options;
+    private readonly Regex _databaseNamePattern;
 
     public TenantCredentialProvider(IOptions<TenantCredentialOptions> options)
     {
         _options = options.Value;
+        _databaseNamePattern = new Regex(
+            _options.DatabaseNamePattern,
+            RegexOptions.Compiled | RegexOptions.CultureInvariant,
+            TimeSpan.FromSeconds(1));
     }
 
     public NpgsqlConnectionStringBuilder Build(TenantDatabaseDescriptor descriptor)
@@ -25,6 +32,14 @@ public sealed class TenantCredentialProvider : ITenantCredentialProvider
                 $"Tenant database host '{descriptor.Host}' is not in the configured allowlist. " +
                 "Refusing to build a connection string for it - this closes off connection-string " +
                 "injection via a tampered or misconfigured catalog row.");
+        }
+
+        if (!_databaseNamePattern.IsMatch(descriptor.Database))
+        {
+            throw new InvalidOperationException(
+                $"Tenant database name '{descriptor.Database}' does not match the configured " +
+                "TenantCredentials:DatabaseNamePattern. Refusing to build a connection string for it - " +
+                "the database name is catalog-sourced and gets the same defense-in-depth as the host.");
         }
 
         if (!_options.Credentials.TryGetValue(descriptor.CredentialRef, out var credential))
