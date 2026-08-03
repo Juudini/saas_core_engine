@@ -200,7 +200,15 @@ if (app.Environment.IsDevelopment() && app.Configuration.GetValue("SeedCatalogOn
     using var scope = app.Services.CreateScope();
     var catalogDb = scope.ServiceProvider.GetRequiredService<CatalogDbContext>();
     await catalogDb.Database.MigrateAsync();
-    await CatalogSeeder.SeedAsync(catalogDb);
+
+    // The demo tenants' database host must match how THIS process reaches the
+    // tenants cluster: "localhost" for `dotnet run` against compose's published
+    // ports, "postgres-tenants" for the containerized api service. Compose sets
+    // CatalogSeed__TenantDbHost accordingly - see SDD section 11.
+    await CatalogSeeder.SeedAsync(
+        catalogDb,
+        app.Configuration.GetValue("CatalogSeed:TenantDbHost", CatalogSeeder.DefaultTenantDbHost)!,
+        app.Configuration.GetValue("CatalogSeed:TenantDbPort", CatalogSeeder.DefaultTenantDbPort));
 }
 
 app.UseExceptionHandler();

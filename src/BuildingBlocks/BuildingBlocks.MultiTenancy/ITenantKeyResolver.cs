@@ -24,15 +24,31 @@ public sealed class HeaderTenantKeyResolver : ITenantKeyResolver
 
     public bool TryResolve(HttpContext context, out string tenantKey)
     {
-        if (context.Request.Headers.TryGetValue(_options.HeaderName, out var values) &&
-            !string.IsNullOrWhiteSpace(values.ToString()))
+        tenantKey = string.Empty;
+
+        if (!context.Request.Headers.TryGetValue(_options.HeaderName, out var values) || values.Count == 0)
         {
-            tenantKey = values.ToString().Trim();
-            return true;
+            return false;
         }
 
-        tenantKey = string.Empty;
-        return false;
+        // A repeated header must not resolve. StringValues.ToString() joins the
+        // values with commas, so "X-Tenant-Id: acme" plus "X-Tenant-Id: globex"
+        // produced the key "acme,globex" - which then failed validation with a
+        // confusing error instead of being recognized as header smuggling.
+        // Returning false here surfaces it as the 400 it is.
+        if (values.Count > 1)
+        {
+            return false;
+        }
+
+        var value = values[0];
+        if (string.IsNullOrWhiteSpace(value))
+        {
+            return false;
+        }
+
+        tenantKey = value.Trim();
+        return true;
     }
 }
 
@@ -73,8 +89,13 @@ public sealed class SubdomainTenantKeyResolver : ITenantKeyResolver
 }
 
 /// <summary>
-/// Tries each configured resolver in order (header first, then subdomain) and
-/// returns the first successful match.
+/// Tries each configured resolver in order (header first, then subdomain).
+///
+/// If two resolvers both produce a key and they DISAGREE, resolution fails
+/// rather than silently preferring the header. Two sources naming different
+/// tenants in one request is either a misconfigured client or someone probing
+/// for a source-precedence bug; answering 400 makes the ambiguity visible
+/// instead of resolving it by accident of ordering.
 /// </summary>
 public sealed class CompositeTenantKeyResolver : ITenantKeyResolver
 {
@@ -87,15 +108,27 @@ public sealed class CompositeTenantKeyResolver : ITenantKeyResolver
 
     public bool TryResolve(HttpContext context, out string tenantKey)
     {
+        string? resolved = null;
+
         foreach (var resolver in _chain)
         {
-            if (resolver.TryResolve(context, out tenantKey))
+            if (!resolver.TryResolve(context, out var candidate))
             {
-                return true;
+                continue;
+            }
+
+            if (resolved is null)
+            {
+                resolved = candidate;
+            }
+            else if (!string.Equals(resolved, candidate, StringComparison.OrdinalIgnoreCase))
+            {
+                tenantKey = string.Empty;
+                return false;
             }
         }
 
-        tenantKey = string.Empty;
-        return false;
+        tenantKey = resolved ?? string.Empty;
+        return resolved is not null;
     }
 }

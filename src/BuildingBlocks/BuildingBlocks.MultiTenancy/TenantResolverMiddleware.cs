@@ -87,11 +87,26 @@ public sealed class TenantResolverMiddleware
 
         if (_options.RequireTenantClaimMatch && !ClaimMatchesResolvedKey(context, normalizedKey))
         {
-            _logger.LogWarning(
-                "Tenant claim mismatch: header/subdomain resolved '{ResolvedKey}' but the JWT " +
-                "tenant_id claim was absent or different. RemoteIp={RemoteIp}",
-                normalizedKey,
-                context.Connection.RemoteIpAddress);
+            // Only a token that carries a DIFFERENT tenant is a possible
+            // impersonation attempt and warrants a warning. An absent claim is
+            // just an unauthenticated request - logging those at Warning meant
+            // every anonymous probe drowned out the signal this line exists for.
+            var presentedTenant = context.User.FindFirst(_options.TenantClaimType)?.Value;
+            if (!string.IsNullOrWhiteSpace(presentedTenant))
+            {
+                _logger.LogWarning(
+                    "Tenant impersonation attempt: token for '{ClaimTenant}' used against tenant " +
+                    "'{ResolvedKey}'. RemoteIp={RemoteIp}",
+                    presentedTenant,
+                    normalizedKey,
+                    context.Connection.RemoteIpAddress);
+            }
+            else
+            {
+                _logger.LogDebug(
+                    "Rejected request for tenant '{ResolvedKey}': no tenant claim on the request.",
+                    normalizedKey);
+            }
 
             await WriteUnresolvedTenantAsync(context);
             return;

@@ -1,15 +1,12 @@
-# See https://aka.ms/customizecontainer to learn how to customize your debug container and how Visual Studio uses this Dockerfile to build your images for faster debugging.
-
-# This stage is used when running from VS in fast mode (Default for Debug configuration)
-FROM mcr.microsoft.com/dotnet/aspnet:10.0 AS base
-USER $APP_UID
+# Pinned to a specific patch tag rather than the floating 10.0: a rebuild months
+# from now must produce the same base image, and "it worked yesterday" is not a
+# supply-chain guarantee. Bump deliberately.
+FROM mcr.microsoft.com/dotnet/aspnet:10.0.4-noble AS base
 WORKDIR /app
 EXPOSE 8080
-EXPOSE 8081
 
-
-# This stage is used to build the service project
-FROM mcr.microsoft.com/dotnet/sdk:10.0 AS build
+# This stage builds and publishes the service.
+FROM mcr.microsoft.com/dotnet/sdk:10.0.104-noble AS build
 ARG BUILD_CONFIGURATION=Release
 WORKDIR /src
 COPY ["Directory.Build.props", "Directory.Packages.props", "./"]
@@ -19,15 +16,21 @@ COPY ["src/BuildingBlocks/BuildingBlocks.MultiTenancy/BuildingBlocks.MultiTenanc
 RUN dotnet restore "./src/Services/SaaS.CoreEngine.Api/SaaS.CoreEngine.Api.csproj"
 COPY . .
 WORKDIR "/src/src/Services/SaaS.CoreEngine.Api"
-RUN dotnet build "./SaaS.CoreEngine.Api.csproj" -c $BUILD_CONFIGURATION -o /app/build
-
-# This stage is used to publish the service project to be copied to the final stage
-FROM build AS publish
-ARG BUILD_CONFIGURATION=Release
+# Publish directly - the separate build stage only produced output that was
+# thrown away, doubling compile time on every image build.
 RUN dotnet publish "./SaaS.CoreEngine.Api.csproj" -c $BUILD_CONFIGURATION -o /app/publish /p:UseAppHost=false
 
-# This stage is used in production or when running from VS in regular mode (Default when not using the Debug configuration)
 FROM base AS final
 WORKDIR /app
-COPY --from=publish /app/publish .
+COPY --from=build /app/publish .
+
+# Non-root, after the COPY so the app directory is not writable by the runtime
+# user - a process that cannot rewrite its own binaries is one less foothold.
+USER $APP_UID
+
+# Uses the liveness endpoint that exists precisely for this: no database checks,
+# so a tenant outage can never mark the container itself unhealthy (SDD 8).
+HEALTHCHECK --interval=10s --timeout=3s --start-period=20s --retries=5 \
+    CMD wget --spider -q http://localhost:8080/health/live || exit 1
+
 ENTRYPOINT ["dotnet", "SaaS.CoreEngine.Api.dll"]
