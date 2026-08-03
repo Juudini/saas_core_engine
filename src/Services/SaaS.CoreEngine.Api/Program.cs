@@ -1,4 +1,5 @@
 using System.Text;
+using System.Threading.RateLimiting;
 using BuildingBlocks.MultiTenancy;
 using Catalog.Admin;
 using Catalog.Admin.Infrastructure;
@@ -20,8 +21,22 @@ builder.Services.AddControllers();
 builder.Services.AddOpenApi();
 
 // --- Catalog (central database) ---
-var catalogConnectionString = builder.Configuration.GetConnectionString("Catalog")
-    ?? "Host=localhost;Port=5433;Database=saas_catalog;Username=postgres;Password=postgres";
+// The localhost/postgres fallback exists for `dotnet run` convenience only -
+// outside Development a missing connection string is a deployment mistake and
+// must fail the process at startup, not silently point at localhost.
+var catalogConnectionString = builder.Configuration.GetConnectionString("Catalog");
+if (string.IsNullOrWhiteSpace(catalogConnectionString))
+{
+    if (!builder.Environment.IsDevelopment())
+    {
+        throw new InvalidOperationException(
+            "ConnectionStrings:Catalog is not configured. The development-only localhost fallback " +
+            "is disabled outside the Development environment.");
+    }
+
+    catalogConnectionString = "Host=localhost;Port=5433;Database=saas_catalog;Username=postgres;Password=postgres";
+}
+
 builder.Services.AddDbContext<CatalogDbContext>(options =>
     options.UseNpgsql(catalogConnectionString, npg => npg.MigrationsHistoryTable("__EFMigrationsHistory")));
 builder.Services.AddScoped<ITenantStore, EfCoreTenantStore>();
@@ -62,8 +77,38 @@ builder.Services.Configure<JwtOptions>(builder.Configuration.GetSection(JwtOptio
 var jwtSection = builder.Configuration.GetSection(JwtOptions.SectionName);
 var jwtIssuer = jwtSection["Issuer"] ?? "saas-core-engine";
 var jwtAudience = jwtSection["Audience"] ?? "saas-core-engine-clients";
-var jwtSigningKey = jwtSection["SigningKey"]
-    ?? "dev-only-signing-key-not-for-production-use-minimum-32-bytes!!";
+
+// The dev key is publicly known (it is committed to this repository), so it can
+// never be allowed to validate tokens outside Development: anyone could mint a
+// token for any tenant. Missing, dev-default, or too-short keys fail startup.
+const string devOnlySigningKey = "dev-only-signing-key-not-for-production-use-minimum-32-bytes!!";
+var jwtSigningKey = jwtSection["SigningKey"];
+if (string.IsNullOrWhiteSpace(jwtSigningKey))
+{
+    if (!builder.Environment.IsDevelopment())
+    {
+        throw new InvalidOperationException(
+            "Jwt:SigningKey is not configured. The committed development key is disabled outside " +
+            "the Development environment - configure a secret key of at least 32 bytes.");
+    }
+
+    jwtSigningKey = devOnlySigningKey;
+}
+else if (!builder.Environment.IsDevelopment())
+{
+    if (jwtSigningKey == devOnlySigningKey)
+    {
+        throw new InvalidOperationException(
+            "Jwt:SigningKey is set to the publicly known development key. Configure a real secret " +
+            "outside the Development environment.");
+    }
+
+    if (Encoding.UTF8.GetByteCount(jwtSigningKey) < 32)
+    {
+        throw new InvalidOperationException(
+            "Jwt:SigningKey must be at least 32 bytes for HMAC-SHA256.");
+    }
+}
 
 builder.Services
     .AddAuthentication(JwtBearerDefaults.AuthenticationScheme)
@@ -82,10 +127,49 @@ builder.Services
         };
     });
 
-builder.Services.AddAuthorization();
+// The reserved operator claim (MultiTenancyOptions.OperatorClaimType) gates
+// operator-facing surfaces like /health/tenants, which enumerate data across
+// tenants and must never be readable with a plain tenant token - or anonymously.
+var operatorClaimType = builder.Configuration
+    .GetSection(MultiTenancyOptions.SectionName)["OperatorClaimType"] ?? "saas_operator";
+builder.Services.AddAuthorization(options =>
+{
+    options.AddPolicy(AuthorizationPolicies.SaasOperator,
+        policy => policy.RequireAuthenticatedUser().RequireClaim(operatorClaimType));
+});
+
+// --- Per-partition rate limiting ---
+// Partitioned by tenant key when present (one noisy tenant cannot consume
+// another tenant's request budget - the HTTP-layer sibling of the connection
+// pool bulkhead), by remote IP otherwise. Runs before authentication so floods
+// are shed before any JWT crypto or catalog work.
+var rateLimitSection = builder.Configuration.GetSection("RateLimiting");
+var rateLimitPermits = rateLimitSection.GetValue("PermitLimit", 100);
+var rateLimitWindowSeconds = rateLimitSection.GetValue("WindowSeconds", 10);
+var tenantHeaderName = builder.Configuration
+    .GetSection(MultiTenancyOptions.SectionName)["HeaderName"] ?? "X-Tenant-Id";
+builder.Services.AddRateLimiter(options =>
+{
+    options.RejectionStatusCode = StatusCodes.Status429TooManyRequests;
+    options.GlobalLimiter = PartitionedRateLimiter.Create<HttpContext, string>(context =>
+    {
+        var tenantKey = context.Request.Headers[tenantHeaderName].ToString();
+        var partitionKey = string.IsNullOrWhiteSpace(tenantKey)
+            ? $"ip:{context.Connection.RemoteIpAddress}"
+            : $"tenant:{tenantKey.Trim().ToLowerInvariant()}";
+
+        return RateLimitPartition.GetFixedWindowLimiter(partitionKey, _ => new FixedWindowRateLimiterOptions
+        {
+            PermitLimit = rateLimitPermits,
+            Window = TimeSpan.FromSeconds(rateLimitWindowSeconds),
+            QueueLimit = 0,
+        });
+    });
+});
 
 // --- Resilience and observability ---
 builder.Services.AddExceptionHandler<TenantUnavailableExceptionHandler>();
+builder.Services.AddExceptionHandler<PlanEntitlementExceptionHandler>();
 builder.Services.AddProblemDetails();
 
 // /health/live: process is up, no dependency checks - a tenant DB outage must
@@ -126,6 +210,8 @@ if (app.Environment.IsDevelopment())
 }
 
 app.UseHttpsRedirection();
+
+app.UseRateLimiter();
 
 app.UseAuthentication();
 app.UseTenantResolution();

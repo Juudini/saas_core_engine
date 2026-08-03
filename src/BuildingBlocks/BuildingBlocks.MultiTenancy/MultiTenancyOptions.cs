@@ -38,9 +38,10 @@ public sealed class MultiTenancyOptions
     public string TenantKeyPattern { get; set; } = "^[a-z0-9][a-z0-9_-]{0,63}$";
 
     /// <summary>
-    /// Optional claim that, when present and valid, allows a SaaS operator to act on
-    /// behalf of a tenant different from their own. Not implemented yet  -
-    /// reserved here so the option shape does not need to change later.
+    /// Claim identifying a SaaS operator. Hosts use it to gate operator-facing,
+    /// cross-tenant surfaces (the API's "SaasOperator" authorization policy
+    /// guards /health/tenants with it). Acting on behalf of another tenant via
+    /// this claim is still not implemented.
     /// </summary>
     public string OperatorClaimType { get; set; } = "saas_operator";
 
