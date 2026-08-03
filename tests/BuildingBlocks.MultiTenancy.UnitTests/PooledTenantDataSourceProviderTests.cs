@@ -130,6 +130,29 @@ public sealed class PooledTenantDataSourceProviderTests
     }
 
     [Fact]
+    public void A_Null_Entry_In_The_Allowlist_Is_Skipped_Rather_Than_Dereferenced()
+    {
+        // Configuration binding can yield a null element (a templated
+        // appsettings emitting an explicit null), and a malformed entry should
+        // not turn every tenant lookup into a NullReferenceException.
+        var credentialOptions = Options.Create(new TenantCredentialOptions
+        {
+            AllowedHosts = [null!, "localhost"],
+            Credentials = new Dictionary<string, TenantCredentialOptions.CredentialEntry>
+            {
+                ["tenants-cluster"] = new() { Username = "postgres", Password = "postgres" },
+            },
+        });
+        using var sut = new PooledTenantDataSourceProvider(
+            new TenantCredentialProvider(credentialOptions),
+            Options.Create(new MultiTenancyOptions()));
+
+        var source = sut.Get(CreateTenant("acme", "tenant_acme"));
+
+        source.ConnectionString.Should().Contain("localhost");
+    }
+
+    [Fact]
     public void Out_Of_Range_Port_Is_Rejected_Before_A_Connection_String_Is_Built()
     {
         // The admin API accepts a port from an operator, so an out-of-range value

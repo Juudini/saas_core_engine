@@ -248,18 +248,29 @@ public sealed class CachedTenantStore : ITenantStore, ITenantCacheControl
     {
         var normalizedKey = tenantKey.Trim().ToLowerInvariant();
 
-        // Order matters. The shared L2 entry is removed BEFORE the stamp is
-        // bumped, so a concurrent reader is left with only two possibilities:
-        // it sees the removal (L2 miss, falls through to a fresh catalog read),
-        // or it sees the bump on its post-read check and declines to cache.
-        // Bumping first left a gap where a reader sampled the already-bumped
-        // stamp on both sides of an L2 hit that had not been removed yet, and so
-        // passed the guard with a stale row.
+        // Local first, and unconditionally: nothing that can block or fail may
+        // stand between this call and this instance ceasing to serve the stale
+        // entry. Evicting L1 early can only ever cause a miss, never staleness.
+        _l1.Remove(L1Key(normalizedKey));
+
+        // Then the shared L2 entry, BEFORE the stamp is bumped, which leaves a
+        // concurrent reader only two possibilities: it sees the removal (L2
+        // miss, falls through to a fresh catalog read), or it sees the bump on
+        // its post-read check and declines to cache. Bumping first left a gap
+        // where a reader sampled the already-bumped stamp on both sides of an L2
+        // hit that had not been removed yet, and so passed the guard with a
+        // stale row.
+        //
+        // CancellationToken.None on purpose: the catalog write has already
+        // committed, so there is nothing left to cancel, and a caller passing a
+        // request-scoped token would otherwise abandon the whole invalidation on
+        // a client disconnect - silently, since the filter below excludes
+        // cancellation.
         try
         {
-            await _l2.RemoveAsync(L2Key(normalizedKey), cancellationToken);
+            await _l2.RemoveAsync(L2Key(normalizedKey), CancellationToken.None);
         }
-        catch (Exception ex) when (ex is not OperationCanceledException)
+        catch (Exception ex)
         {
             _logger.LogError(ex,
                 "Failed to remove the shared L2 entry for tenant '{TenantKey}'; other instances may serve " +
@@ -269,16 +280,15 @@ public sealed class CachedTenantStore : ITenantStore, ITenantCacheControl
 
         MarkInvalidated(normalizedKey);
 
-        // Local eviction must happen even if Redis is unreachable - this instance
-        // can at least stop serving the stale entry itself, and the L1/L2 TTLs
-        // remain the backstop for the rest of the fleet.
+        // Again, after the bump: a reader whose cache write straddled it would
+        // otherwise leave a fresh stale entry behind the one we already removed.
         _l1.Remove(L1Key(normalizedKey));
 
         try
         {
-            await _invalidator.PublishInvalidationAsync(normalizedKey, cancellationToken);
+            await _invalidator.PublishInvalidationAsync(normalizedKey, CancellationToken.None);
         }
-        catch (Exception ex) when (ex is not OperationCanceledException)
+        catch (Exception ex)
         {
             _logger.LogError(ex,
                 "Failed to publish invalidation for tenant '{TenantKey}'. This instance evicted its " +

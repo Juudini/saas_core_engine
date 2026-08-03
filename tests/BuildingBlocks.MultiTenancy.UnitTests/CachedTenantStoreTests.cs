@@ -185,6 +185,57 @@ public sealed class CachedTenantStoreTests
     }
 
     [Fact]
+    public async Task Invalidation_Evicts_L1_Even_When_The_Shared_Cache_Is_Unreachable()
+    {
+        // A Redis outage must not stop this instance from ceasing to serve the
+        // stale entry. Nothing that can block or throw may sit between the call
+        // and the local eviction - and a cancelled token must not silently
+        // abandon the whole invalidation either.
+        var tenant = FakeTenantStore.CreateSample();
+        var inner = new FakeTenantStore().Add(tenant);
+        var l1 = new MemoryCache(new MemoryCacheOptions());
+        var l2 = new ThrowingDistributedCache();
+        var invalidator = new FakeTenantCacheInvalidator();
+        var sut = new CachedTenantStore(
+            inner, l1, l2, invalidator, Options.Create(new MultiTenancyOptions()),
+            NullLogger<CachedTenantStore>.Instance);
+
+        await sut.FindByKeyAsync("acme");
+        l1.TryGetValue("tenant:l1:acme", out TenantInfo? _).Should().BeTrue();
+
+        await sut.InvalidateAsync("acme", new CancellationToken(canceled: true));
+
+        l1.TryGetValue("tenant:l1:acme", out TenantInfo? _).Should().BeFalse(
+            "the local entry must be dropped regardless of Redis or the caller's token");
+        invalidator.PublishCount.Should().Be(1, "the fleet must still be told");
+    }
+
+    /// <summary>IDistributedCache whose every operation fails, standing in for an unreachable Redis.</summary>
+    private sealed class ThrowingDistributedCache : IDistributedCache
+    {
+        public byte[]? Get(string key) => throw new InvalidOperationException("unreachable");
+
+        public Task<byte[]?> GetAsync(string key, CancellationToken token = default) =>
+            throw new InvalidOperationException("unreachable");
+
+        public void Refresh(string key) => throw new InvalidOperationException("unreachable");
+
+        public Task RefreshAsync(string key, CancellationToken token = default) =>
+            throw new InvalidOperationException("unreachable");
+
+        public void Remove(string key) => throw new InvalidOperationException("unreachable");
+
+        public Task RemoveAsync(string key, CancellationToken token = default) =>
+            throw new InvalidOperationException("unreachable");
+
+        public void Set(string key, byte[] value, DistributedCacheEntryOptions options) =>
+            throw new InvalidOperationException("unreachable");
+
+        public Task SetAsync(string key, byte[] value, DistributedCacheEntryOptions options, CancellationToken token = default) =>
+            throw new InvalidOperationException("unreachable");
+    }
+
+    [Fact]
     public void Store_Instances_Never_Subscribe_To_The_Invalidator()
     {
         // Regression guard for the scoped-decorator lifetime bug: CachedTenantStore

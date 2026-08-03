@@ -40,8 +40,12 @@ public sealed class TenantCredentialProvider : ITenantCredentialProvider
         // several spellings - and the catalog's (host, port, database) unique
         // index, the only structural guard against two tenants sharing a
         // physical database, would see those as different hosts.
+        // string.Equals, not host.Equals: configuration binding can produce a
+        // null element (a templated appsettings emitting an explicit null in the
+        // array), and the instance call would throw NullReferenceException on it
+        // instead of skipping a malformed entry.
         var canonicalHost = _options.AllowedHosts
-            .FirstOrDefault(host => host.Equals(descriptor.Host, StringComparison.OrdinalIgnoreCase));
+            .FirstOrDefault(host => string.Equals(host, descriptor.Host, StringComparison.OrdinalIgnoreCase));
 
         if (canonicalHost is null)
         {
