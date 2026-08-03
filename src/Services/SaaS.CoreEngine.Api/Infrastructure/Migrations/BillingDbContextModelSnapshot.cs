@@ -23,6 +23,8 @@ namespace SaaS.CoreEngine.Api.Infrastructure.Migrations
             NpgsqlModelBuilderExtensions.HasPostgresExtension(modelBuilder, "citext");
             NpgsqlModelBuilderExtensions.UseIdentityByDefaultColumns(modelBuilder);
 
+            modelBuilder.HasSequence("invoice_number_seq");
+
             modelBuilder.Entity("SaaS.CoreEngine.Api.Domain.Customer", b =>
                 {
                     b.Property<Guid>("Id")
@@ -133,7 +135,11 @@ namespace SaaS.CoreEngine.Api.Infrastructure.Migrations
 
                     b.HasKey("Id");
 
+                    b.HasIndex("CreatedAt");
+
                     b.HasIndex("CustomerId");
+
+                    b.HasIndex("IssueDate");
 
                     b.HasIndex("Number")
                         .IsUnique();

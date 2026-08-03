@@ -5,7 +5,11 @@ namespace BuildingBlocks.MultiTenancy.UnitTests;
 /// <summary>Simple counting fake standing in for the L3 catalog store.</summary>
 internal sealed class FakeTenantStore : ITenantStore
 {
-    public int FindByKeyCallCount { get; private set; }
+    private int _findByKeyCallCount;
+    private TimeSpan _lookupDelay = TimeSpan.Zero;
+
+    /// <summary>Interlocked because concurrency tests call this from many threads at once.</summary>
+    public int FindByKeyCallCount => Volatile.Read(ref _findByKeyCallCount);
 
     private readonly Dictionary<string, TenantInfo> _tenants = new();
 
@@ -15,10 +19,23 @@ internal sealed class FakeTenantStore : ITenantStore
         return this;
     }
 
-    public Task<TenantInfo?> FindByKeyAsync(string key, CancellationToken cancellationToken = default)
+    /// <summary>Makes the L3 read slow enough for concurrent callers to pile up behind it.</summary>
+    public FakeTenantStore WithLookupDelay(TimeSpan delay)
     {
-        FindByKeyCallCount++;
-        return Task.FromResult(_tenants.GetValueOrDefault(key));
+        _lookupDelay = delay;
+        return this;
+    }
+
+    public async Task<TenantInfo?> FindByKeyAsync(string key, CancellationToken cancellationToken = default)
+    {
+        Interlocked.Increment(ref _findByKeyCallCount);
+
+        if (_lookupDelay > TimeSpan.Zero)
+        {
+            await Task.Delay(_lookupDelay, cancellationToken);
+        }
+
+        return _tenants.GetValueOrDefault(key);
     }
 
     public Task<IReadOnlyList<TenantInfo>> ListAsync(TenantStatus? status = null, CancellationToken cancellationToken = default)

@@ -1,6 +1,105 @@
-@SaaS.CoreEngine.Api_HostAddress = http://localhost:5147
+@host = http://localhost:5147
+@tenant = acme
 
-GET {{SaaS.CoreEngine.Api_HostAddress}}/weatherforecast/
-Accept: application/json
+### Issue a dev token (Development only). Copy accessToken into @token below.
+POST {{host}}/api/dev/token
+Content-Type: application/json
+
+{ "tenantKey": "{{tenant}}" }
+
+### Issue an OPERATOR token - required by /health/tenants and /api/admin/*.
+POST {{host}}/api/dev/token
+Content-Type: application/json
+
+{ "tenantKey": "{{tenant}}", "operator": true }
+
+@token = paste-an-accessToken-here
+
+### Which tenant did the pipeline resolve?
+GET {{host}}/api/_diagnostics/whoami
+Authorization: Bearer {{token}}
+X-Tenant-Id: {{tenant}}
+
+### Which physical database is this request hitting? (operator-only outside Development)
+GET {{host}}/api/_diagnostics/db
+Authorization: Bearer {{token}}
+X-Tenant-Id: {{tenant}}
+
+### The confused-deputy check: an acme token against globex must be rejected.
+GET {{host}}/api/_diagnostics/whoami
+Authorization: Bearer {{token}}
+X-Tenant-Id: globex
+
+### Customers (paged)
+GET {{host}}/api/customers?page=1&pageSize=20
+Authorization: Bearer {{token}}
+X-Tenant-Id: {{tenant}}
 
 ###
+POST {{host}}/api/customers
+Authorization: Bearer {{token}}
+X-Tenant-Id: {{tenant}}
+Content-Type: application/json
+
+{
+  "name": "Wayne Enterprises",
+  "taxId": "20-11111111-2",
+  "email": "billing@wayne.example",
+  "countryCode": "AR"
+}
+
+### Products
+POST {{host}}/api/products
+Authorization: Bearer {{token}}
+X-Tenant-Id: {{tenant}}
+Content-Type: application/json
+
+{ "sku": "SKU-001", "name": "Consulting hour", "unitPrice": 120.00, "currency": "USD", "taxRate": 0.21 }
+
+### Create an invoice (ids from the two calls above)
+POST {{host}}/api/invoices
+Authorization: Bearer {{token}}
+X-Tenant-Id: {{tenant}}
+Content-Type: application/json
+
+{
+  "customerId": "00000000-0000-0000-0000-000000000000",
+  "issueDate": "2026-08-01",
+  "dueDate": "2026-08-31",
+  "currency": "USD",
+  "lineItems": [ { "productId": "00000000-0000-0000-0000-000000000000", "quantity": 3 } ]
+}
+
+### Issue it (Draft -> Issued)
+POST {{host}}/api/invoices/00000000-0000-0000-0000-000000000000/status
+Authorization: Bearer {{token}}
+X-Tenant-Id: {{tenant}}
+Content-Type: application/json
+
+{ "status": "Issued" }
+
+### Plan-gated: 403 with a required_plan hint on Starter (acme), 200 on Pro (globex).
+GET {{host}}/api/invoices/00000000-0000-0000-0000-000000000000/export-pdf
+Authorization: Bearer {{token}}
+X-Tenant-Id: {{tenant}}
+
+### Fleet circuit-breaker state (operator token required)
+GET {{host}}/health/tenants
+Authorization: Bearer {{token}}
+
+### Suspend a tenant - writes the row, audits it, invalidates the fleet cache
+POST {{host}}/api/admin/tenants/globex/suspend
+Authorization: Bearer {{token}}
+Content-Type: application/json
+
+{ "reason": "non-payment" }
+
+###
+POST {{host}}/api/admin/tenants/globex/reactivate
+Authorization: Bearer {{token}}
+
+### Liveness never touches a database; readiness gates on the catalog only.
+GET {{host}}/health/live
+
+###
+GET {{host}}/health/ready

@@ -73,11 +73,22 @@ public sealed class CatalogDbContext : DbContext
             tenant.Property(t => t.Status)
                 .HasConversion<string>()
                 .HasMaxLength(32);
-            tenant.Property(t => t.DbHost).HasMaxLength(256).IsRequired();
+            // citext, like Key. Hostnames are case-insensitive in DNS, but a
+            // varchar column makes the unique index below compare ordinally - so
+            // "Postgres-Tenants" and "postgres-tenants" were two distinct index
+            // keys naming ONE physical database. That let two tenants be pointed
+            // at the same database while the constraint that exists to forbid
+            // exactly that reported no conflict.
+            tenant.Property(t => t.DbHost).HasColumnType("citext").HasMaxLength(256).IsRequired();
             tenant.Property(t => t.DbName).HasMaxLength(128).IsRequired();
             // Two tenants pointing at the same physical database would be a silent
             // data leak - the unique constraint makes that impossible by construction.
-            tenant.HasIndex(t => t.DbName).IsUnique();
+            // Scoped to (host, port, database), which is the real invariant: the
+            // name alone would forbid "tenant_acme" on a second cluster, blocking
+            // multi-cluster scale-out while not actually being the thing that
+            // identifies a physical database. DbHost being citext is what makes
+            // this hold against differently-cased spellings of the same host.
+            tenant.HasIndex(t => new { t.DbHost, t.DbPort, t.DbName }).IsUnique();
             tenant.Property(t => t.CredentialRef).HasMaxLength(128).IsRequired();
             tenant.Property(t => t.SchemaVersion).HasMaxLength(64);
 
@@ -100,13 +111,20 @@ public sealed class CatalogDbContext : DbContext
             history.ToTable("tenant_migration_history");
             history.HasKey(h => h.Id);
             history.Property(h => h.Id).UseIdentityAlwaysColumn();
-            history.Property(h => h.MigrationId).HasMaxLength(256).IsRequired();
+            // Unbounded in length on purpose: its only writer stores a summary
+            // listing every migration applied in the batch, which outgrew a
+            // varchar(256) after a handful of migrations and failed the INSERT -
+            // losing the audit trail precisely when it mattered most.
+            history.Property(h => h.MigrationId).IsRequired();
             history.Property(h => h.Outcome).HasConversion<string>().HasMaxLength(32);
             history.Property(h => h.ErrorMessage).HasMaxLength(4000);
+            history.HasIndex(h => new { h.TenantId, h.AppliedAt });
             history.HasOne(h => h.Tenant)
                 .WithMany(t => t.MigrationHistory)
                 .HasForeignKey(h => h.TenantId)
-                .OnDelete(DeleteBehavior.Cascade);
+                // Restrict, not Cascade: offboarding a tenant must not silently
+                // erase the record of what was applied to its database.
+                .OnDelete(DeleteBehavior.Restrict);
         });
 
         modelBuilder.Entity<TenantEvent>(evt =>
@@ -116,10 +134,13 @@ public sealed class CatalogDbContext : DbContext
             evt.Property(e => e.Id).UseIdentityAlwaysColumn();
             evt.Property(e => e.EventType).HasMaxLength(128).IsRequired();
             evt.Property(e => e.Payload).HasColumnType("jsonb").IsRequired();
+            evt.HasIndex(e => new { e.TenantId, e.OccurredAt });
             evt.HasOne(e => e.Tenant)
                 .WithMany(t => t.Events)
                 .HasForeignKey(e => e.TenantId)
-                .OnDelete(DeleteBehavior.Cascade);
+                // Restrict, not Cascade: an append-only audit log that deletes
+                // itself with the subject it audits is not an audit log.
+                .OnDelete(DeleteBehavior.Restrict);
         });
     }
 }

@@ -12,11 +12,15 @@ namespace BuildingBlocks.MultiTenancy;
 /// database is down trips its own circuit and fails fast, without touching any
 /// other tenant's requests or connections.
 ///
-/// Also implements DbCommandInterceptor.CommandFailed: a pooled connection can
+/// Also implements IDbCommandInterceptor.CommandFailed: a pooled connection can
 /// be already open when the database goes down, so the failure surfaces when a
-/// *command* runs, not when the connection opens. Recording that failure here
-/// feeds the same per-tenant circuit breaker, so repeated mid-query failures
+/// *command* runs, not when the connection opens. Commands are not executed
+/// inside the pipeline; instead their failures are recorded into the same
+/// per-tenant circuit breaker after the fact, so repeated mid-query failures
 /// still trip the circuit even though ConnectionOpeningAsync never saw them.
+/// Only failures that indicate the database is unreachable count
+/// (TenantDatabaseFailureClassifier) - a constraint violation or bad SQL is
+/// proof the database is up, and must never open the tenant's circuit.
 /// </summary>
 public sealed class TenantResilienceConnectionInterceptor : DbConnectionInterceptor, IDbCommandInterceptor
 {
@@ -29,6 +33,33 @@ public sealed class TenantResilienceConnectionInterceptor : DbConnectionIntercep
     {
         _pipelineProvider = pipelineProvider;
         _tenantContext = tenantContext;
+    }
+
+    public override InterceptionResult ConnectionOpening(
+        DbConnection connection,
+        ConnectionEventData eventData,
+        InterceptionResult result)
+    {
+        // Synchronous EF operations open connections through this overload, not
+        // the async one - without it, sync paths would silently bypass the
+        // timeout and circuit breaker entirely.
+        if (!_tenantContext.TryGet(out var tenant))
+        {
+            return base.ConnectionOpening(connection, eventData, result);
+        }
+
+        var pipeline = _pipelineProvider.GetFor(tenant.Id);
+
+        try
+        {
+            pipeline.Execute(() => connection.Open());
+        }
+        catch (Exception ex)
+        {
+            throw new TenantUnavailableException(tenant.Id, ex);
+        }
+
+        return InterceptionResult.Suppress();
     }
 
     public override async ValueTask<InterceptionResult> ConnectionOpeningAsync(
@@ -52,6 +83,13 @@ public sealed class TenantResilienceConnectionInterceptor : DbConnectionIntercep
                 async ct => await connection.OpenAsync(ct),
                 cancellationToken);
         }
+        catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
+        {
+            // The caller (e.g. a disconnecting HTTP client) cancelled - that is
+            // not a tenant outage, so surface it as the cancellation it is
+            // instead of a misleading 503.
+            throw;
+        }
         catch (Exception ex)
         {
             throw new TenantUnavailableException(tenant.Id, ex);
@@ -64,18 +102,27 @@ public sealed class TenantResilienceConnectionInterceptor : DbConnectionIntercep
 
     public void CommandFailed(DbCommand command, CommandErrorEventData eventData)
     {
-        RecordCommandFailure();
+        RecordCommandFailure(eventData.Exception);
     }
 
     public Task CommandFailedAsync(DbCommand command, CommandErrorEventData eventData, CancellationToken cancellationToken = default)
     {
-        RecordCommandFailure();
+        RecordCommandFailure(eventData.Exception);
         return Task.CompletedTask;
     }
 
-    private void RecordCommandFailure()
+    private void RecordCommandFailure(Exception exception)
     {
         if (!_tenantContext.TryGet(out var tenant))
+        {
+            return;
+        }
+
+        // Only unavailability counts. Feeding every command failure through the
+        // breaker meant a handful of ordinary constraint violations (duplicate
+        // TaxId inserts, FK-restricted deletes - user input, not outages) could
+        // open the circuit and take the whole tenant offline for BreakDuration.
+        if (!TenantDatabaseFailureClassifier.IsAvailabilityFailure(exception))
         {
             return;
         }
@@ -86,7 +133,7 @@ public sealed class TenantResilienceConnectionInterceptor : DbConnectionIntercep
         var pipeline = _pipelineProvider.GetFor(tenant.Id);
         try
         {
-            pipeline.Execute(() => throw new InvalidOperationException("Synthetic failure to update circuit breaker state."));
+            pipeline.Execute(() => throw new InvalidOperationException("Synthetic failure to update circuit breaker state.", exception));
         }
         catch
         {

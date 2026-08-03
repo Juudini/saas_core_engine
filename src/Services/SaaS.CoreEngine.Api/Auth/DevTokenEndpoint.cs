@@ -16,7 +16,12 @@ namespace SaaS.CoreEngine.Api.Auth;
 /// </summary>
 public static class DevTokenEndpoint
 {
-    public sealed record IssueTokenRequest(string TenantKey);
+    /// <param name="TenantKey">Tenant the token's tenant_id claim asserts membership of.</param>
+    /// <param name="Operator">
+    /// When true, also adds the SaaS operator claim so operator-gated surfaces
+    /// (e.g. /health/tenants) can be exercised locally.
+    /// </param>
+    public sealed record IssueTokenRequest(string TenantKey, bool Operator = false);
 
     public static IResult Issue(
         [FromBody] IssueTokenRequest request,
@@ -31,11 +36,16 @@ public static class DevTokenEndpoint
         var jwt = jwtOptions.Value;
         var claimType = multiTenancyOptions.Value.TenantClaimType;
 
-        var claims = new[]
+        var claims = new List<Claim>
         {
-            new Claim(claimType, request.TenantKey.Trim().ToLowerInvariant()),
-            new Claim(JwtRegisteredClaimNames.Sub, $"dev-user-{request.TenantKey}"),
+            new(claimType, request.TenantKey.Trim().ToLowerInvariant()),
+            new(JwtRegisteredClaimNames.Sub, $"dev-user-{request.TenantKey}"),
         };
+
+        if (request.Operator)
+        {
+            claims.Add(new Claim(multiTenancyOptions.Value.OperatorClaimType, "true"));
+        }
 
         var signingKey = new SymmetricSecurityKey(Encoding.UTF8.GetBytes(jwt.SigningKey));
         var credentials = new SigningCredentials(signingKey, SecurityAlgorithms.HmacSha256);

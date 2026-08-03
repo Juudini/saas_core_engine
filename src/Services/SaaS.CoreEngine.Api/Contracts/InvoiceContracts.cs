@@ -23,6 +23,8 @@ public sealed record InvoiceDto(
 
 public sealed record CreateInvoiceLineItemRequest(Guid ProductId, decimal Quantity);
 
+public sealed record ChangeInvoiceStatusRequest(string Status);
+
 public sealed record CreateInvoiceRequest(
     Guid CustomerId, DateOnly IssueDate, DateOnly DueDate, string Currency,
     string? Notes, IReadOnlyList<CreateInvoiceLineItemRequest> LineItems

@@ -17,14 +17,29 @@ public sealed class CatalogHealthCheck : IHealthCheck
         _db = db;
     }
 
+    /// <summary>
+    /// Bounds how long the probe itself may take. A readiness check that hangs
+    /// as long as the connection timeout allows is indistinguishable, to the
+    /// load balancer, from one that never answers.
+    /// </summary>
+    private static readonly TimeSpan ProbeTimeout = TimeSpan.FromSeconds(2);
+
     public async Task<HealthCheckResult> CheckHealthAsync(HealthCheckContext context, CancellationToken cancellationToken = default)
     {
+        using var timeout = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
+        timeout.CancelAfter(ProbeTimeout);
+
         try
         {
-            var canConnect = await _db.Database.CanConnectAsync(cancellationToken);
+            var canConnect = await _db.Database.CanConnectAsync(timeout.Token);
             return canConnect
                 ? HealthCheckResult.Healthy("Catalog database is reachable.")
                 : HealthCheckResult.Unhealthy("Catalog database did not respond to a connectivity check.");
+        }
+        catch (OperationCanceledException) when (!cancellationToken.IsCancellationRequested)
+        {
+            return HealthCheckResult.Unhealthy(
+                $"Catalog database did not respond within {ProbeTimeout.TotalSeconds:0}s.");
         }
         catch (Exception ex)
         {

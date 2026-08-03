@@ -27,6 +27,12 @@ public sealed class BillingDbContext : TenantDbContext
 
     protected override void OnModelCreating(ModelBuilder modelBuilder)
     {
+        // Invoice numbers come from a database sequence, not COUNT()+1: a
+        // sequence is race-free under concurrent creates and never re-issues a
+        // number after a delete (numbering may have gaps - the acceptable
+        // trade-off; duplicate live numbers are not).
+        modelBuilder.HasSequence<long>("invoice_number_seq");
+
         modelBuilder.Entity<Customer>(customer =>
         {
             customer.ToTable("customers");
@@ -64,6 +70,10 @@ public sealed class BillingDbContext : TenantDbContext
             invoice.HasKey(i => i.Id);
             invoice.Property(i => i.Number).HasMaxLength(64).IsRequired();
             invoice.HasIndex(i => i.Number).IsUnique();
+            // IssueDate serves the default list ordering; CreatedAt serves the
+            // per-month quota count, which attributes usage by server clock.
+            invoice.HasIndex(i => i.IssueDate);
+            invoice.HasIndex(i => i.CreatedAt);
             invoice.Property(i => i.Status).HasConversion<string>().HasMaxLength(32);
             invoice.Property(i => i.Currency).HasMaxLength(3).IsRequired();
             invoice.Property(i => i.Subtotal).HasColumnType("numeric(18,2)");

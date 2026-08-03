@@ -1,11 +1,7 @@
-using BuildingBlocks.MultiTenancy;
 using Microsoft.AspNetCore.Diagnostics;
 using Microsoft.AspNetCore.Http;
 using Microsoft.Extensions.DependencyInjection;
 using Microsoft.Extensions.Logging;
-using Npgsql;
-using Polly.CircuitBreaker;
-using Polly.Timeout;
 
 namespace BuildingBlocks.MultiTenancy;
 
@@ -15,14 +11,19 @@ namespace BuildingBlocks.MultiTenancy;
 /// tenant's requests should fail - and they should fail with a status code that
 /// tells the caller to retry later, not a generic 500.
 ///
-/// Recognizes three failure shapes:
+/// Recognizes two failure shapes (both via TenantDatabaseFailureClassifier):
 ///  - TenantUnavailableException: thrown explicitly by
 ///    TenantResilienceConnectionInterceptor when opening a connection fails.
-///  - NpgsqlException / TimeoutException / BrokenCircuitException /
-///    TimeoutRejectedException: thrown when an already-open, pooled connection
-///    fails mid-query (e.g. the database went down after the connection was
-///    established) - the interceptor only guards the open, not every command,
-///    so these must be recognized here too rather than surfacing as a bare 500.
+///  - Network-level Npgsql failures / timeouts / open circuits surfacing when an
+///    already-open, pooled connection fails mid-query (e.g. the database went
+///    down after the connection was established) - the interceptor only guards
+///    the open, not every command, so these must be recognized here too rather
+///    than surfacing as a bare 500.
+///
+/// Deliberately NOT recognized: PostgresException with a statement-level
+/// SQLSTATE (constraint violation, bad SQL, ...). Those prove the database is
+/// up; mapping them to 503+Retry-After invited clients to retry requests that
+/// can never succeed.
 ///
 /// Registered via app.UseExceptionHandler() before the tenant resolution/routing
 /// pipeline.
@@ -40,7 +41,7 @@ public sealed class TenantUnavailableExceptionHandler : IExceptionHandler
 
     public async ValueTask<bool> TryHandleAsync(HttpContext httpContext, Exception exception, CancellationToken cancellationToken)
     {
-        if (!IsTenantDatabaseFailure(exception))
+        if (!TenantDatabaseFailureClassifier.IsAvailabilityFailure(exception))
         {
             return false;
         }
@@ -67,23 +68,5 @@ public sealed class TenantUnavailableExceptionHandler : IExceptionHandler
         }, cancellationToken);
 
         return true;
-    }
-
-    private static bool IsTenantDatabaseFailure(Exception exception)
-    {
-        // Npgsql.EntityFrameworkCore.PostgreSQL's execution strategy wraps
-        // transient failures in an InvalidOperationException with the real
-        // NpgsqlException as InnerException - unwrap before checking type.
-        var current = exception;
-        while (current is not null)
-        {
-            if (current is TenantUnavailableException or NpgsqlException or BrokenCircuitException or TimeoutRejectedException)
-            {
-                return true;
-            }
-            current = current.InnerException;
-        }
-
-        return false;
     }
 }

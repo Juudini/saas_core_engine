@@ -109,7 +109,7 @@ namespace Catalog.Admin.Infrastructure.Migrations
                     b.Property<string>("DbHost")
                         .IsRequired()
                         .HasMaxLength(256)
-                        .HasColumnType("character varying(256)");
+                        .HasColumnType("citext");
 
                     b.Property<string>("DbName")
                         .IsRequired()
@@ -149,9 +149,6 @@ namespace Catalog.Admin.Infrastructure.Migrations
 
                     b.HasKey("Id");
 
-                    b.HasIndex("DbName")
-                        .IsUnique();
-
                     b.HasIndex("Key")
                         .IsUnique();
 
@@ -160,6 +157,9 @@ namespace Catalog.Admin.Infrastructure.Migrations
                     b.HasIndex("Status")
                         .HasDatabaseName("ix_tenants_status_active")
                         .HasFilter("\"Status\" = 'Active'");
+
+                    b.HasIndex("DbHost", "DbPort", "DbName")
+                        .IsUnique();
 
                     b.ToTable("tenants", (string)null);
                 });
@@ -189,7 +189,7 @@ namespace Catalog.Admin.Infrastructure.Migrations
 
                     b.HasKey("Id");
 
-                    b.HasIndex("TenantId");
+                    b.HasIndex("TenantId", "OccurredAt");
 
                     b.ToTable("tenant_events", (string)null);
                 });
@@ -214,8 +214,7 @@ namespace Catalog.Admin.Infrastructure.Migrations
 
                     b.Property<string>("MigrationId")
                         .IsRequired()
-                        .HasMaxLength(256)
-                        .HasColumnType("character varying(256)");
+                        .HasColumnType("text");
 
                     b.Property<string>("Outcome")
                         .IsRequired()
@@ -227,7 +226,7 @@ namespace Catalog.Admin.Infrastructure.Migrations
 
                     b.HasKey("Id");
 
-                    b.HasIndex("TenantId");
+                    b.HasIndex("TenantId", "AppliedAt");
 
                     b.ToTable("tenant_migration_history", (string)null);
                 });
@@ -270,7 +269,7 @@ namespace Catalog.Admin.Infrastructure.Migrations
                     b.HasOne("Catalog.Admin.Domain.Tenant", "Tenant")
                         .WithMany("Events")
                         .HasForeignKey("TenantId")
-                        .OnDelete(DeleteBehavior.Cascade)
+                        .OnDelete(DeleteBehavior.Restrict)
                         .IsRequired();
 
                     b.Navigation("Tenant");
@@ -281,7 +280,7 @@ namespace Catalog.Admin.Infrastructure.Migrations
                     b.HasOne("Catalog.Admin.Domain.Tenant", "Tenant")
                         .WithMany("MigrationHistory")
                         .HasForeignKey("TenantId")
-                        .OnDelete(DeleteBehavior.Cascade)
+                        .OnDelete(DeleteBehavior.Restrict)
                         .IsRequired();
 
                     b.Navigation("Tenant");

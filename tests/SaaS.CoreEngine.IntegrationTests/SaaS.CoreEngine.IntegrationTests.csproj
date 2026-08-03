@@ -27,6 +27,11 @@
     <ProjectReference Include="..\..\src\Services\SaaS.CoreEngine.Api\SaaS.CoreEngine.Api.csproj" />
     <ProjectReference Include="..\..\src\Services\Catalog.Admin\Catalog.Admin.csproj" />
     <ProjectReference Include="..\..\src\BuildingBlocks\BuildingBlocks.MultiTenancy\BuildingBlocks.MultiTenancy.csproj" />
+    <!-- DbMigratorIntegrationTests execs Tools.DbMigrator.dll from its own build
+         output, so it must be built first even though no type here references
+         it. ReferenceOutputAssembly=false keeps this a pure build-order edge. -->
+    <ProjectReference Include="..\..\src\Tools\Tools.DbMigrator\Tools.DbMigrator.csproj"
+                      ReferenceOutputAssembly="false" />
   </ItemGroup>
 
 </Project>

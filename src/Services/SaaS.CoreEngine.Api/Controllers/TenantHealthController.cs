@@ -1,6 +1,7 @@
 using BuildingBlocks.MultiTenancy;
 using Microsoft.AspNetCore.Authorization;
 using Microsoft.AspNetCore.Mvc;
+using SaaS.CoreEngine.Api.Auth;
 
 namespace SaaS.CoreEngine.Api.Controllers;
 
@@ -11,10 +12,15 @@ namespace SaaS.CoreEngine.Api.Controllers;
 /// separately for dashboards/alerting rather than as a readiness gate.
 /// Reports each tenant's circuit breaker state as tracked by
 /// ITenantCircuitStateTracker, without opening any new connections.
+///
+/// Operator-only: this response enumerates every tenant key and status - the
+/// SaaS's entire customer list. It sits under the tenant-resolution-exempt
+/// /health prefix, so the authorization policy is the ONLY thing between it
+/// and the internet; it must never be [AllowAnonymous].
 /// </summary>
 [ApiController]
 [Route("health/tenants")]
-[AllowAnonymous]
+[Authorize(Policy = AuthorizationPolicies.SaasOperator)]
 public sealed class TenantHealthController : ControllerBase
 {
     private readonly ITenantStore _tenantStore;

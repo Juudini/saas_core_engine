@@ -143,4 +143,61 @@ public sealed class TenantResolverMiddlewareTests : IAsyncLifetime
 
         response.StatusCode.Should().Be(HttpStatusCode.OK);
     }
+
+    [Fact]
+    public async Task Malformed_Tenant_Key_Returns_400_Without_Touching_The_Store()
+    {
+        var storeCallsBefore = _factory.TenantStore.FindByKeyCallCount;
+        var request = new HttpRequestMessage(HttpMethod.Get, "/api/_diagnostics/whoami");
+        request.Headers.Add("X-Tenant-Id", "acme;DROP TABLE tenants");
+
+        var response = await _client.SendAsync(request);
+
+        response.StatusCode.Should().Be(HttpStatusCode.BadRequest);
+        _factory.TenantStore.FindByKeyCallCount.Should().Be(storeCallsBefore,
+            "attacker-controlled input must be shape-validated before any backend work");
+    }
+
+    [Fact]
+    public async Task Unauthenticated_Requests_Are_Rejected_Without_Touching_The_Store()
+    {
+        // The claim cross-check needs only the resolved key, so it runs before
+        // the store lookup: unauthenticated probing can never hammer the catalog
+        // (there is no negative caching for unknown keys - by design).
+        var storeCallsBefore = _factory.TenantStore.FindByKeyCallCount;
+        var request = new HttpRequestMessage(HttpMethod.Get, "/api/_diagnostics/whoami");
+        request.Headers.Add("X-Tenant-Id", "acme");
+
+        var response = await _client.SendAsync(request);
+
+        response.StatusCode.Should().Be(HttpStatusCode.Unauthorized);
+        response.Headers.WwwAuthenticate.ToString().Should().Contain("Bearer");
+        _factory.TenantStore.FindByKeyCallCount.Should().Be(storeCallsBefore);
+    }
+
+    [Fact]
+    public async Task Unknown_Tenant_And_Claim_Mismatch_Produce_Indistinguishable_401_Bodies()
+    {
+        // A 401 that says "unknown tenant" for one key and "claim mismatch" for
+        // another is a tenant-existence oracle. Both rejections must read
+        // identically to an outside observer.
+        var tokenForUnknown = await IssueTokenAsync("does-not-exist");
+        var unknownRequest = new HttpRequestMessage(HttpMethod.Get, "/api/_diagnostics/whoami");
+        unknownRequest.Headers.Authorization = new AuthenticationHeaderValue("Bearer", tokenForUnknown);
+        unknownRequest.Headers.Add("X-Tenant-Id", "does-not-exist");
+
+        var tokenForAcme = await IssueTokenAsync("acme");
+        var mismatchRequest = new HttpRequestMessage(HttpMethod.Get, "/api/_diagnostics/whoami");
+        mismatchRequest.Headers.Authorization = new AuthenticationHeaderValue("Bearer", tokenForAcme);
+        mismatchRequest.Headers.Add("X-Tenant-Id", "globex");
+
+        var unknownResponse = await _client.SendAsync(unknownRequest);
+        var mismatchResponse = await _client.SendAsync(mismatchRequest);
+
+        unknownResponse.StatusCode.Should().Be(HttpStatusCode.Unauthorized);
+        mismatchResponse.StatusCode.Should().Be(HttpStatusCode.Unauthorized);
+        var unknownBody = await unknownResponse.Content.ReadAsStringAsync();
+        var mismatchBody = await mismatchResponse.Content.ReadAsStringAsync();
+        unknownBody.Should().Be(mismatchBody);
+    }
 }

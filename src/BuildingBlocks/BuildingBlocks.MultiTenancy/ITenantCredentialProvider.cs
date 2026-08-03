@@ -36,8 +36,25 @@ public sealed class TenantCredentialOptions
     /// Hosts a tenant's TenantDatabaseDescriptor.Host is allowed to specify. Any
     /// value not in this list is rejected before a connection string is built,
     /// closing off a catalog row pointing at an unexpected host.
+    ///
+    /// Empty by default, and NOT "localhost": IConfiguration binds arrays by
+    /// appending to whatever the property already holds, so a built-in default
+    /// survives every attempt to configure it away - a production deployment
+    /// listing only its real cluster would still silently accept "localhost".
+    /// Configuration must state the allowlist explicitly; an empty one rejects
+    /// every tenant with a message saying so.
     /// </summary>
-    public string[] AllowedHosts { get; set; } = ["localhost"];
+    public string[] AllowedHosts { get; set; } = [];
+
+    /// <summary>
+    /// Regex a descriptor's Database name must fully match before a connection
+    /// string is built - the same defense-in-depth as AllowedHosts, for the other
+    /// catalog-sourced coordinate. The default admits conventional Postgres
+    /// names (lowercase letters, digits, underscore, max identifier length) and
+    /// rejects anything that could smuggle quoting or option syntax through a
+    /// tampered catalog row.
+    /// </summary>
+    public string DatabaseNamePattern { get; set; } = "^[a-z0-9_]{1,63}$";
 
     public sealed class CredentialEntry
     {

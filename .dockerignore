@@ -24,7 +24,12 @@
 LICENSE
 README.md
 !**/.gitignore
-!.git/HEAD
-!.git/config
-!.git/packed-refs
-!.git/refs/heads/**
+
+# Deliberately NOT re-including .git/config (the VS template does): it can carry
+# credentials in remote URLs or an http.extraheader, and nothing in the build
+# needs it. Same for tests and docs, which only bloat the context and bust the
+# layer cache on every docs edit.
+tests/
+docs/
+**/*.md
+**/TestResults

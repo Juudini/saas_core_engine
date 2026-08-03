@@ -7,6 +7,9 @@ internal sealed class FakeTenantStore : ITenantStore
 {
     private readonly Dictionary<string, TenantInfo> _tenants = new();
 
+    /// <summary>Total FindByKeyAsync calls - lets tests assert which rejections avoid the store entirely.</summary>
+    public int FindByKeyCallCount { get; private set; }
+
     public FakeTenantStore Add(TenantInfo tenant)
     {
         _tenants[tenant.Key] = tenant;
@@ -14,7 +17,10 @@ internal sealed class FakeTenantStore : ITenantStore
     }
 
     public Task<TenantInfo?> FindByKeyAsync(string key, CancellationToken cancellationToken = default)
-        => Task.FromResult(_tenants.GetValueOrDefault(key));
+    {
+        FindByKeyCallCount++;
+        return Task.FromResult(_tenants.GetValueOrDefault(key));
+    }
 
     public Task<IReadOnlyList<TenantInfo>> ListAsync(TenantStatus? status = null, CancellationToken cancellationToken = default)
         => Task.FromResult<IReadOnlyList<TenantInfo>>(_tenants.Values.ToList());

@@ -10,11 +10,16 @@ services:
       POSTGRES_PASSWORD: ${CATALOG_DB_PASSWORD:-postgres}
       POSTGRES_DB: saas_catalog
     ports:
-      - "${CATALOG_DB_PORT:-5433}:5432"
+      # Bound to the loopback interface: the default 0.0.0.0 publishes a
+      # default-credential Postgres to every network the dev machine is on.
+      - "${BIND_ADDRESS:-127.0.0.1}:${CATALOG_DB_PORT:-5433}:5432"
     volumes:
       - postgres-central-data:/var/lib/postgresql
     healthcheck:
-      test: ["CMD-SHELL", "pg_isready -U ${CATALOG_DB_USER:-postgres} -d saas_catalog"]
+      # Runs a real query, not just pg_isready: during initdb the server accepts
+      # local connections while still bootstrapping, so pg_isready can report
+      # healthy before the database is actually usable.
+      test: ["CMD-SHELL", "psql -U ${CATALOG_DB_USER:-postgres} -d saas_catalog -c 'SELECT 1' || exit 1"]
       interval: 5s
       timeout: 5s
       retries: 10
@@ -30,12 +35,14 @@ services:
       # physical database per tenant (tenant_acme, tenant_globex) instead of a
       # single default database, matching the Database-per-Tenant model.
     ports:
-      - "${TENANTS_DB_PORT:-5434}:5432"
+      - "${BIND_ADDRESS:-127.0.0.1}:${TENANTS_DB_PORT:-5434}:5432"
     volumes:
       - postgres-tenants-data:/var/lib/postgresql
       - ./docker/postgres-tenants/init:/docker-entrypoint-initdb.d:ro
     healthcheck:
-      test: ["CMD-SHELL", "pg_isready -U ${TENANTS_DB_USER:-postgres}"]
+      # Queries a database the init script creates, so "healthy" means the
+      # per-tenant databases actually exist - not merely that Postgres booted.
+      test: ["CMD-SHELL", "psql -U ${TENANTS_DB_USER:-postgres} -d tenant_acme -c 'SELECT 1' || exit 1"]
       interval: 5s
       timeout: 5s
       retries: 10
@@ -44,10 +51,14 @@ services:
     image: redis:8-alpine
     container_name: saas-redis
     restart: unless-stopped
+    # Redis holds each tenant's database coordinates (the L2 cache), so anyone
+    # who can write to it can repoint a tenant at a database they control.
+    # Password-protected and loopback-bound even in the dev stack.
+    command: ["redis-server", "--requirepass", "${REDIS_PASSWORD:-devredispassword}"]
     ports:
-      - "${REDIS_PORT:-6379}:6379"
+      - "${BIND_ADDRESS:-127.0.0.1}:${REDIS_PORT:-6379}:6379"
     healthcheck:
-      test: ["CMD", "redis-cli", "ping"]
+      test: ["CMD-SHELL", "redis-cli -a \"${REDIS_PASSWORD:-devredispassword}\" ping | grep -q PONG"]
       interval: 5s
       timeout: 5s
       retries: 10
@@ -66,7 +77,7 @@ services:
       redis:
         condition: service_healthy
     ports:
-      - "${API_PORT:-8080}:8080"
+      - "${BIND_ADDRESS:-127.0.0.1}:${API_PORT:-8080}:8080"
     environment:
       ASPNETCORE_ENVIRONMENT: ${ASPNETCORE_ENVIRONMENT:-Development}
       ASPNETCORE_HTTP_PORTS: "8080"
@@ -74,8 +85,20 @@ services:
       TenantCredentials__AllowedHosts__0: "postgres-tenants"
       TenantCredentials__Credentials__tenants-cluster__Username: "${TENANTS_DB_USER:-postgres}"
       TenantCredentials__Credentials__tenants-cluster__Password: "${TENANTS_DB_PASSWORD:-postgres}"
-      Redis__ConnectionString: "redis:6379"
+      Redis__ConnectionString: "redis:6379,password=${REDIS_PASSWORD:-devredispassword}"
       Jwt__SigningKey: "${JWT_SIGNING_KEY:-dev-only-signing-key-not-for-production-use-minimum-32-bytes!!}"
+      # Inside compose the tenants cluster is reachable by service name, not on
+      # localhost. Seeding the demo tenants with the right host is what makes
+      # `docker compose up api` actually able to serve them - this used to be a
+      # documented dead end (SDD section 11).
+      CatalogSeed__TenantDbHost: "postgres-tenants"
+      CatalogSeed__TenantDbPort: "5432"
+    healthcheck:
+      test: ["CMD", "wget", "--spider", "-q", "http://localhost:8080/health/live"]
+      interval: 10s
+      timeout: 3s
+      retries: 5
+      start_period: 20s
 
 volumes:
   postgres-central-data:

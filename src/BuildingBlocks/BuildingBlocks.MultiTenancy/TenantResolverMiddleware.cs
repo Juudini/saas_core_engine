@@ -20,15 +20,23 @@ namespace BuildingBlocks.MultiTenancy;
 ///
 /// Rejection matrix:
 ///  - No tenant key resolved (no header, no subdomain match)        -> 400 Bad Request
+///  - Tenant key fails format validation                            -> 400 Bad Request
+///  - JWT tenant_id claim absent or different from resolved key     -> 401 Unauthorized (+ warning log)
 ///  - Tenant key does not match any tenant in the store             -> 401 Unauthorized
 ///  - Tenant is Suspended or Archived                               -> 403 Forbidden
-///  - JWT tenant_id claim present but different from resolved key   -> 401 Unauthorized (+ warning log)
 ///  - Path is in MultiTenancyOptions.ExemptPaths                    -> bypassed entirely
+///
+/// Check order is deliberate: the claim comparison needs only the resolved key,
+/// so it runs BEFORE the store lookup. An unauthenticated caller (or one probing
+/// other tenants' keys) is rejected without ever reaching the catalog - and the
+/// 401 bodies for "claim mismatch" and "unknown tenant" are identical, so the
+/// response never doubles as a tenant-existence oracle.
 /// </summary>
 public sealed class TenantResolverMiddleware
 {
     private readonly RequestDelegate _next;
     private readonly MultiTenancyOptions _options;
+    private readonly System.Text.RegularExpressions.Regex _tenantKeyPattern;
     private readonly ILogger<TenantResolverMiddleware> _logger;
 
     public TenantResolverMiddleware(
@@ -38,6 +46,10 @@ public sealed class TenantResolverMiddleware
     {
         _next = next;
         _options = options.Value;
+        _tenantKeyPattern = new System.Text.RegularExpressions.Regex(
+            _options.TenantKeyPattern,
+            System.Text.RegularExpressions.RegexOptions.Compiled | System.Text.RegularExpressions.RegexOptions.CultureInvariant,
+            TimeSpan.FromSeconds(1));
         _logger = logger;
     }
 
@@ -62,13 +74,50 @@ public sealed class TenantResolverMiddleware
         }
 
         var normalizedKey = tenantKey.Trim().ToLowerInvariant();
+
+        // Validate the shape before the key touches the store, the cache key
+        // space, or a log line - attacker-controlled input stops here.
+        if (!_tenantKeyPattern.IsMatch(normalizedKey))
+        {
+            await WriteProblemAsync(context, StatusCodes.Status400BadRequest,
+                "Invalid tenant key.",
+                "The tenant key has an invalid format.");
+            return;
+        }
+
+        if (_options.RequireTenantClaimMatch && !ClaimMatchesResolvedKey(context, normalizedKey))
+        {
+            // Only a token that carries a DIFFERENT tenant is a possible
+            // impersonation attempt and warrants a warning. An absent claim is
+            // just an unauthenticated request - logging those at Warning meant
+            // every anonymous probe drowned out the signal this line exists for.
+            var presentedTenant = context.User.FindFirst(_options.TenantClaimType)?.Value;
+            if (!string.IsNullOrWhiteSpace(presentedTenant))
+            {
+                _logger.LogWarning(
+                    "Tenant impersonation attempt: token for '{ClaimTenant}' used against tenant " +
+                    "'{ResolvedKey}'. RemoteIp={RemoteIp}",
+                    presentedTenant,
+                    normalizedKey,
+                    context.Connection.RemoteIpAddress);
+            }
+            else
+            {
+                _logger.LogDebug(
+                    "Rejected request for tenant '{ResolvedKey}': no tenant claim on the request.",
+                    normalizedKey);
+            }
+
+            await WriteUnresolvedTenantAsync(context);
+            return;
+        }
+
         var tenant = await tenantStore.FindByKeyAsync(normalizedKey, context.RequestAborted);
 
         if (tenant is null)
         {
-            await WriteProblemAsync(context, StatusCodes.Status401Unauthorized,
-                "Unknown tenant.",
-                "The specified tenant could not be resolved.");
+            // Same body as the claim-mismatch rejection above, on purpose.
+            await WriteUnresolvedTenantAsync(context);
             return;
         }
 
@@ -80,25 +129,11 @@ public sealed class TenantResolverMiddleware
             return;
         }
 
-        if (_options.RequireTenantClaimMatch && !ClaimMatchesResolvedTenant(context, tenant))
-        {
-            _logger.LogWarning(
-                "Tenant impersonation attempt: header/subdomain resolved '{ResolvedKey}' but the JWT " +
-                "tenant_id claim did not match. RemoteIp={RemoteIp}",
-                tenant.Key,
-                context.Connection.RemoteIpAddress);
-
-            await WriteProblemAsync(context, StatusCodes.Status401Unauthorized,
-                "Tenant claim mismatch.",
-                "The authenticated token does not grant access to the requested tenant.");
-            return;
-        }
-
         contextSetter.Set(tenant);
         await _next(context);
     }
 
-    private bool ClaimMatchesResolvedTenant(HttpContext context, TenantInfo tenant)
+    private bool ClaimMatchesResolvedKey(HttpContext context, string normalizedKey)
     {
         var claimValue = context.User.FindFirst(_options.TenantClaimType)?.Value;
 
@@ -111,7 +146,16 @@ public sealed class TenantResolverMiddleware
             return false;
         }
 
-        return string.Equals(claimValue.Trim(), tenant.Key, StringComparison.OrdinalIgnoreCase);
+        return string.Equals(claimValue.Trim(), normalizedKey, StringComparison.OrdinalIgnoreCase);
+    }
+
+    private static Task WriteUnresolvedTenantAsync(HttpContext context)
+    {
+        // RFC 7235: a 401 carries a challenge naming the expected scheme.
+        context.Response.Headers.WWWAuthenticate = "Bearer";
+        return WriteProblemAsync(context, StatusCodes.Status401Unauthorized,
+            "Tenant could not be resolved.",
+            "The request's credentials do not grant access to the requested tenant.");
     }
 
     private bool IsExemptPath(PathString path) =>

@@ -62,10 +62,15 @@ public sealed class EfCoreTenantStore : ITenantStore
             Database = tenant.DbName,
             CredentialRef = tenant.CredentialRef,
         },
+        // Case-insensitive on purpose: every other key in the system (tenant key,
+        // header name, claim value) compares case-insensitively, and a feature
+        // gate that silently fails on "Invoices.Export.Pdf" vs the seeded
+        // lowercase key would read as a plan bug, not a typo.
         Features = tenant.Plan.Features
             .Where(f => f.IsEnabled)
             .Select(f => f.FeatureKey)
-            .ToHashSet(),
-        Quotas = tenant.Plan.Quotas.ToDictionary(q => q.QuotaKey, q => q.LimitValue),
+            .ToHashSet(StringComparer.OrdinalIgnoreCase),
+        Quotas = tenant.Plan.Quotas.ToDictionary(
+            q => q.QuotaKey, q => q.LimitValue, StringComparer.OrdinalIgnoreCase),
     };
 }

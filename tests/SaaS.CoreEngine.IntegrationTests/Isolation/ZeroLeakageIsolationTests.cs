@@ -164,7 +164,9 @@ public sealed class ZeroLeakageIsolationTests : IAsyncLifetime
         var globexListResponse = await SendAuthenticatedAsync(HttpMethod.Get, "/api/customers", "globex");
         globexListResponse.StatusCode.Should().Be(HttpStatusCode.OK);
         var globexList = await globexListResponse.Content.ReadFromJsonAsync<JsonElement>();
-        globexList.EnumerateArray().Should().BeEmpty();
+        globexList.GetProperty("items").EnumerateArray().Should().BeEmpty();
+        globexList.GetProperty("totalCount").GetInt32().Should().Be(0,
+            "the count must not leak the existence of another tenant's rows either");
 
         // Not reachable by exact GUID either - a direct GET must 404, not 403 or
         // "empty result": Globex's connection cannot see acme's database at all.
@@ -185,7 +187,8 @@ public sealed class ZeroLeakageIsolationTests : IAsyncLifetime
         var globexListResponse = await SendAuthenticatedAsync(HttpMethod.Get, "/api/invoices", "globex");
         globexListResponse.StatusCode.Should().Be(HttpStatusCode.OK);
         var globexInvoices = await globexListResponse.Content.ReadFromJsonAsync<JsonElement>();
-        globexInvoices.EnumerateArray().Should().BeEmpty();
+        globexInvoices.GetProperty("items").EnumerateArray().Should().BeEmpty();
+        globexInvoices.GetProperty("totalCount").GetInt32().Should().Be(0);
 
         var globexGetResponse = await SendAuthenticatedAsync(HttpMethod.Get, $"/api/invoices/{acmeInvoiceId}", "globex");
         globexGetResponse.StatusCode.Should().Be(HttpStatusCode.NotFound);

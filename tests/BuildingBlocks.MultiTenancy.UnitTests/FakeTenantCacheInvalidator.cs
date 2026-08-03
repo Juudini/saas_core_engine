@@ -13,6 +13,9 @@ internal sealed class FakeTenantCacheInvalidator : ITenantCacheInvalidator
 
     public int PublishCount { get; private set; }
 
+    /// <summary>How many subscriptions have been registered - the invalidation listener should add exactly one, ever.</summary>
+    public int SubscriberCount => _subscribers.Count;
+
     public Task PublishInvalidationAsync(string tenantKey, CancellationToken cancellationToken = default)
     {
         PublishCount++;
