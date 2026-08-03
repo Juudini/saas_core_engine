@@ -122,30 +122,59 @@ public sealed class InvoicesController : ControllerBase
 
         var totals = InvoiceCalculator.Calculate(lineInputs);
 
+        // A quota that cannot bind needs no serialization. EnsureWithinQuota
+        // returns immediately when the plan defines no such quota or sets -1
+        // (unlimited), so taking a SERIALIZABLE transaction for those tenants
+        // buys nothing and costs a great deal: the month COUNT takes an SIRead
+        // predicate lock over the same range every concurrent INSERT writes
+        // into, which is the textbook write-skew shape - so SSI aborts all but
+        // one of any overlapping set. Enterprise tenants, the ones explicitly
+        // marked unlimited and by definition the highest-volume, would have paid
+        // the most contention for a check that can never fail.
+        var quotaLimit = _featureFlags.GetQuota(InvoicesPerMonthQuotaKey);
+        if (quotaLimit is null or -1)
+        {
+            return await CreateInvoiceAsync(request, customer, totals, cancellationToken);
+        }
+
         // Serializable makes the quota check-then-insert atomic, but that is
         // precisely the isolation level that aborts honest work: two concurrent
         // creates counting the same month legitimately produce SQLSTATE 40001,
         // which Postgres documents as "retry the whole transaction". Retrying
-        // here is what keeps that an implementation detail instead of a 500 the
-        // caller has to understand. A fresh transaction per attempt is required -
-        // an aborted one cannot be reused.
+        // here keeps that an implementation detail instead of a 500 the caller
+        // has to understand. A fresh transaction per attempt is required - an
+        // aborted one cannot be reused.
         for (var attempt = 1; ; attempt++)
         {
             try
             {
                 return await CreateWithinQuotaAsync(request, customer, totals, monthStart, monthEnd, cancellationToken);
             }
-            catch (Exception ex) when (attempt <= MaxSerializationRetries && IsConcurrencyRetryable(ex))
+            catch (Exception ex) when (IsConcurrencyRetryable(ex))
             {
+                if (attempt > MaxSerializationRetries)
+                {
+                    // Out of attempts. Answering 503 + Retry-After rather than
+                    // letting the raw 40001 escape: no handler claims class-40
+                    // SQLSTATEs (they are deliberately NOT availability
+                    // failures), so it would surface as exactly the opaque 500
+                    // this retry loop exists to prevent - one that pages on-call
+                    // and trips client circuit breakers for a purely transient
+                    // condition the caller could safely retry.
+                    Response.Headers.RetryAfter = "1";
+                    return this.Problem(StatusCodes.Status503ServiceUnavailable,
+                        "Too many concurrent invoice creations for this tenant. Retry shortly.");
+                }
+
                 _db.ChangeTracker.Clear();
-                // Brief jittered backoff so the retries of two colliding requests
-                // do not line up and collide again.
-                await Task.Delay(Random.Shared.Next(10, 40) * attempt, cancellationToken);
+                // Jittered backoff longer than one transaction round-trip, so
+                // colliding retries genuinely spread out instead of re-colliding.
+                await Task.Delay(Random.Shared.Next(25, 120) * attempt, cancellationToken);
             }
         }
     }
 
-    private const int MaxSerializationRetries = 3;
+    private const int MaxSerializationRetries = 4;
 
     /// <summary>
     /// SQLSTATE 40001 (serialization_failure) and 40P01 (deadlock_detected) are
@@ -181,6 +210,23 @@ public sealed class InvoicesController : ControllerBase
 
         _featureFlags.EnsureWithinQuota(InvoicesPerMonthQuotaKey, issuedThisMonth);
 
+        var result = await CreateInvoiceAsync(request, customer, totals, cancellationToken);
+        await transaction.CommitAsync(cancellationToken);
+
+        return result;
+    }
+
+    /// <summary>
+    /// Builds and persists the invoice. Runs inside the caller's transaction
+    /// when a quota has to be enforced atomically, and standalone when the
+    /// tenant's plan has no binding quota.
+    /// </summary>
+    private async Task<IActionResult> CreateInvoiceAsync(
+        CreateInvoiceRequest request,
+        Customer customer,
+        InvoiceCalculator.InvoiceTotals totals,
+        CancellationToken cancellationToken)
+    {
         var now = _timeProvider.GetUtcNow();
         var invoice = new Invoice
         {
@@ -218,7 +264,6 @@ public sealed class InvoicesController : ControllerBase
 
         _db.Invoices.Add(invoice);
         await _db.SaveChangesAsync(cancellationToken);
-        await transaction.CommitAsync(cancellationToken);
 
         return CreatedAtAction(nameof(GetById), new { id = invoice.Id }, InvoiceDto.FromDomain(invoice));
     }

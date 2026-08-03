@@ -81,9 +81,35 @@ public sealed class TenantLifecycleService
 
         AppendEvent(tenant, "tenant.plan_changed", new { from = previousPlanCode, to = plan.Code });
         await _db.SaveChangesAsync(cancellationToken);
-        await _cacheControl.InvalidateAsync(tenant.Key, cancellationToken);
+        await PropagateAsync(tenant, evictDataSource: false);
 
         return tenant;
+    }
+
+    /// <summary>
+    /// Post-commit propagation: evict the fleet's cached metadata and, when the
+    /// tenant's connection details or status changed, its pooled data source.
+    ///
+    /// Deliberately NOT passed the request's CancellationToken. The catalog write
+    /// has already committed, so there is nothing left to cancel - and a client
+    /// that disconnects mid-request would otherwise cancel the invalidation,
+    /// leaving every instance serving the old plan or status until its cache
+    /// expires while the database says otherwise. The eviction runs in a finally
+    /// so a failure to reach Redis cannot skip it either.
+    /// </summary>
+    private async Task PropagateAsync(Tenant tenant, bool evictDataSource)
+    {
+        try
+        {
+            await _cacheControl.InvalidateAsync(tenant.Key, CancellationToken.None);
+        }
+        finally
+        {
+            if (evictDataSource)
+            {
+                _dataSources.Evict(TenantId.From(tenant.Id));
+            }
+        }
     }
 
     /// <summary>
@@ -135,8 +161,7 @@ public sealed class TenantLifecycleService
         });
 
         await _db.SaveChangesAsync(cancellationToken);
-        await _cacheControl.InvalidateAsync(tenant.Key, cancellationToken);
-        _dataSources.Evict(TenantId.From(tenant.Id));
+        await PropagateAsync(tenant, evictDataSource: true);
 
         return tenant;
     }
@@ -166,14 +191,9 @@ public sealed class TenantLifecycleService
 
         // Invalidate AFTER the commit: publishing first would let another
         // instance repopulate its cache from the pre-commit row and stay stale.
-        await _cacheControl.InvalidateAsync(tenant.Key, cancellationToken);
-
-        if (status != Domain.TenantStatus.Active)
-        {
-            // Drop the pooled connections too - a suspended tenant should not
-            // keep holding open connections to its database.
-            _dataSources.Evict(TenantId.From(tenant.Id));
-        }
+        // A suspended tenant also drops its pooled connections - it should not
+        // keep holding open connections to its database.
+        await PropagateAsync(tenant, evictDataSource: status != Domain.TenantStatus.Active);
 
         return tenant;
     }

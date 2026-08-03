@@ -40,6 +40,24 @@ public sealed class TenantUnavailableException : Exception
 }
 
 /// <summary>
+/// Thrown when a tenant's database coordinates are unusable: a host outside the
+/// allowlist, a port out of range, a database name failing the configured
+/// pattern, or an unknown CredentialRef.
+///
+/// A dedicated type rather than a bare InvalidOperationException so callers that
+/// accept coordinates from an operator (the tenant admin API) can answer 400
+/// with the reason, without also swallowing unrelated invalid-operation faults
+/// and reporting internal failures as if they were the caller's fault.
+/// </summary>
+public sealed class InvalidTenantDatabaseDescriptorException : Exception
+{
+    public InvalidTenantDatabaseDescriptorException(string message)
+        : base(message)
+    {
+    }
+}
+
+/// <summary>
 /// Thrown when admitting another tenant would exceed the process's aggregate
 /// connection budget (MultiTenancyOptions.MaxTotalPoolSize).
 ///

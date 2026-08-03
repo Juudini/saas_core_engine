@@ -1,3 +1,4 @@
+using BuildingBlocks.MultiTenancy;
 using Catalog.Admin;
 using Microsoft.AspNetCore.Authorization;
 using Microsoft.AspNetCore.Mvc;
@@ -94,10 +95,21 @@ public sealed class TenantAdminController : ControllerBase
     [HttpPost("{tenantKey}/rotate-database")]
     public async Task<IActionResult> RotateDatabase(string tenantKey, RotateDatabaseRequest request, CancellationToken cancellationToken)
     {
-        var tenant = await _lifecycle.RotateDatabaseAsync(
-            tenantKey, request.DbHost, request.DbPort, request.DbName, request.CredentialRef, cancellationToken);
+        try
+        {
+            var tenant = await _lifecycle.RotateDatabaseAsync(
+                tenantKey, request.DbHost, request.DbPort, request.DbName, request.CredentialRef, cancellationToken);
 
-        return tenant is null ? NotFound() : Ok(Describe(tenant));
+            return tenant is null ? NotFound() : Ok(Describe(tenant));
+        }
+        catch (InvalidTenantDatabaseDescriptorException ex)
+        {
+            // Coordinates the connection layer would refuse. Rejecting them here
+            // is what keeps a rotation from answering 200 and then breaking every
+            // request for the tenant; the specific exception type means unrelated
+            // internal faults are not reported to the operator as a 400.
+            return this.Problem(StatusCodes.Status400BadRequest, ex.Message);
+        }
     }
 
     private static object Describe(Catalog.Admin.Domain.Tenant tenant) => new

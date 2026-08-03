@@ -105,7 +105,22 @@ public sealed class PooledTenantDataSourceProviderTests
 
         var act = () => sut.Get(tenantWithBadHost);
 
-        act.Should().Throw<InvalidOperationException>().WithMessage("*allowlist*");
+        act.Should().Throw<InvalidTenantDatabaseDescriptorException>().WithMessage("*allowlist*");
+    }
+
+    [Fact]
+    public void Out_Of_Range_Port_Is_Rejected_Before_A_Connection_String_Is_Built()
+    {
+        // The admin API accepts a port from an operator, so an out-of-range value
+        // must be refused at the same layer as the host and database name -
+        // otherwise it is persisted and the tenant is unreachable afterwards.
+        using var sut = CreateSut();
+        var tenant = CreateTenant("acme", "tenant_acme");
+        var badPort = tenant with { Database = tenant.Database with { Port = 70000 } };
+
+        var act = () => sut.Get(badPort);
+
+        act.Should().Throw<InvalidTenantDatabaseDescriptorException>().WithMessage("*65535*");
     }
 
     [Fact]
@@ -116,7 +131,7 @@ public sealed class PooledTenantDataSourceProviderTests
 
         var act = () => sut.Get(tenantWithBadDbName);
 
-        act.Should().Throw<InvalidOperationException>().WithMessage("*DatabaseNamePattern*");
+        act.Should().Throw<InvalidTenantDatabaseDescriptorException>().WithMessage("*DatabaseNamePattern*");
     }
 
     [Fact]

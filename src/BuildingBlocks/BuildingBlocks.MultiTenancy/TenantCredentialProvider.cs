@@ -36,15 +36,21 @@ public sealed class TenantCredentialProvider : ITenantCredentialProvider
 
         if (!_options.AllowedHosts.Contains(descriptor.Host, StringComparer.OrdinalIgnoreCase))
         {
-            throw new InvalidOperationException(
+            throw new InvalidTenantDatabaseDescriptorException(
                 $"Tenant database host '{descriptor.Host}' is not in the configured allowlist. " +
                 "Refusing to build a connection string for it - this closes off connection-string " +
                 "injection via a tampered or misconfigured catalog row.");
         }
 
+        if (descriptor.Port is < 1 or > 65535)
+        {
+            throw new InvalidTenantDatabaseDescriptorException(
+                $"Tenant database port {descriptor.Port} is outside the valid range 1-65535.");
+        }
+
         if (!_databaseNamePattern.IsMatch(descriptor.Database))
         {
-            throw new InvalidOperationException(
+            throw new InvalidTenantDatabaseDescriptorException(
                 $"Tenant database name '{descriptor.Database}' does not match the configured " +
                 "TenantCredentials:DatabaseNamePattern. Refusing to build a connection string for it - " +
                 "the database name is catalog-sourced and gets the same defense-in-depth as the host.");
@@ -52,7 +58,7 @@ public sealed class TenantCredentialProvider : ITenantCredentialProvider
 
         if (!_options.Credentials.TryGetValue(descriptor.CredentialRef, out var credential))
         {
-            throw new InvalidOperationException(
+            throw new InvalidTenantDatabaseDescriptorException(
                 $"No credentials configured for CredentialRef '{descriptor.CredentialRef}'. " +
                 "Add an entry under TenantCredentials:Credentials in configuration/secrets.");
         }

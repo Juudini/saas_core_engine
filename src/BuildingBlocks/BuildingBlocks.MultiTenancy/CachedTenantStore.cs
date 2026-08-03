@@ -100,12 +100,29 @@ public sealed class CachedTenantStore : ITenantStore, ITenantCacheControl
         // the system does when Redis is not configured at all. Letting the
         // exception escape turned an optional cache into a fleet-wide outage
         // for every tenant.
+        //
+        // Stamped like the L3 path below, and for the same reason - this is the
+        // MORE common path, so guarding only L3 left the wider hole: a
+        // suspension landing while an L2 read is in flight would evict an L1
+        // entry that does not exist yet, and this promotion would then write the
+        // pre-suspension row into L1 afterwards. With L2 already removed, no
+        // further invalidation touches it, so the instance serves a suspended
+        // tenant for the full L1 TTL.
+        var stampBeforeL2 = InvalidationStamps.GetValueOrDefault(normalizedKey);
         var l2Bytes = await TryGetFromL2Async(normalizedKey, cancellationToken);
         if (l2Bytes is not null)
         {
             var fromL2 = Deserialize(l2Bytes);
             if (fromL2 is not null)
             {
+                if (InvalidationStamps.GetValueOrDefault(normalizedKey) != stampBeforeL2)
+                {
+                    _logger.LogDebug(
+                        "Tenant '{TenantKey}' was invalidated during an L2 read; serving the result uncached.",
+                        normalizedKey);
+                    return fromL2;
+                }
+
                 StoreInL1(l1CacheKey, fromL2);
                 return fromL2;
             }
