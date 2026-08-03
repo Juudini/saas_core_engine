@@ -41,10 +41,16 @@ public sealed class TenantUnavailableException : Exception
 
 /// <summary>
 /// Thrown when admitting another tenant would exceed the process's aggregate
-/// connection budget (MultiTenancyOptions.MaxTotalPoolSize). Maps to 503 like
-/// any other "this tenant cannot be served right now" condition, but the cause
-/// is capacity planning, not a database outage - the message says which knob to
-/// turn.
+/// connection budget (MultiTenancyOptions.MaxTotalPoolSize).
+///
+/// Classified as an availability failure, so it answers 503 + Retry-After. That
+/// is honest specifically because capacity here is reclaimable: TenantDataSourceReaper
+/// releases tenants idle beyond DataSourceIdleTimeout, so a retry genuinely can
+/// succeed. It would be the wrong answer if the ceiling were static - telling a
+/// client to retry something that cannot succeed is the anti-pattern
+/// TenantDatabaseFailureClassifier exists to prevent - so if you disable
+/// reaping, expect this to be a persistent 503 for un-admitted tenants and size
+/// MaxTotalPoolSize accordingly. The message names the knob either way.
 /// </summary>
 public sealed class TenantConnectionBudgetExceededException : Exception
 {

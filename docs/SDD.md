@@ -70,10 +70,15 @@ to disagree with the header).
 Subdomain, composable via `CompositeTenantKeyResolver`. Header is checked
 first.
 
-A repeated `X-Tenant-Id` header does not resolve (two values would otherwise
-be comma-joined into a single bogus key), and when header and subdomain both
-resolve but *disagree*, resolution fails rather than letting source precedence
-silently decide the tenant.
+A repeated `X-Tenant-Id` header does not resolve (two values would otherwise be
+comma-joined into a single bogus key). When header and subdomain both resolve
+but *disagree*, the higher-precedence source wins and the disagreement is
+logged; `RejectAmbiguousTenantSources` turns that into a 400 instead. It is off
+by default because rejecting breaks a legitimate shape — an API served at a
+fixed hostname with subdomain resolution also enabled reads every header-based
+request as that hostname disagreeing with the header. Preferring one source is
+safe because the header alone grants nothing: the JWT claim must still match
+whichever key was resolved.
 
 **Rejection matrix** (`TenantResolverMiddleware`), in evaluation order:
 

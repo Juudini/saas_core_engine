@@ -31,11 +31,14 @@ public static class ServiceCollectionExtensions
 
         services.AddScoped<HeaderTenantKeyResolver>();
         services.AddScoped<SubdomainTenantKeyResolver>();
-        services.AddScoped<ITenantKeyResolver>(sp => new CompositeTenantKeyResolver(new ITenantKeyResolver[]
-        {
-            sp.GetRequiredService<HeaderTenantKeyResolver>(),
-            sp.GetRequiredService<SubdomainTenantKeyResolver>(),
-        }));
+        services.AddScoped<ITenantKeyResolver>(sp => new CompositeTenantKeyResolver(
+            new ITenantKeyResolver[]
+            {
+                sp.GetRequiredService<HeaderTenantKeyResolver>(),
+                sp.GetRequiredService<SubdomainTenantKeyResolver>(),
+            },
+            sp.GetRequiredService<Microsoft.Extensions.Options.IOptions<MultiTenancyOptions>>(),
+            sp.GetService<Microsoft.Extensions.Logging.ILogger<CompositeTenantKeyResolver>>()));
 
         services.AddScoped<IFeatureFlagService, PlanFeatureFlagService>();
 

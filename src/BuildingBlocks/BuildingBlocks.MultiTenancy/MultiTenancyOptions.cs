@@ -18,6 +18,19 @@ public sealed class MultiTenancyOptions
     public string? BaseDomain { get; set; }
 
     /// <summary>
+    /// When true, a request whose header and subdomain name DIFFERENT tenants is
+    /// rejected (400) instead of resolving to the higher-precedence source.
+    ///
+    /// Off by default because it breaks a legitimate shape: an API served at a
+    /// fixed hostname with subdomain resolution also enabled reads every
+    /// header-based request as that hostname disagreeing with the header. Turn
+    /// it on when every tenant genuinely has its own subdomain. Either way the
+    /// header alone grants nothing - the JWT tenant claim must still match the
+    /// resolved key.
+    /// </summary>
+    public bool RejectAmbiguousTenantSources { get; set; }
+
+    /// <summary>
     /// Request paths exempt from tenant resolution (health checks, OpenAPI, dev
     /// token issuance, and the operator admin API which acts ON tenants rather
     /// than within one). Exempt paths carry no tenant context, so anything

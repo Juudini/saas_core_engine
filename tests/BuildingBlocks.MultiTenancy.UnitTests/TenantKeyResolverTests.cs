@@ -91,15 +91,32 @@ public sealed class TenantKeyResolverTests
     }
 
     [Fact]
-    public void Composite_Refuses_When_Header_And_Subdomain_Disagree()
+    public void Composite_Prefers_The_Header_When_Sources_Disagree()
     {
-        // Silently preferring the header made source precedence - not the
-        // request - decide the tenant. Disagreement is now a 400.
+        // First-wins by default. Rejecting outright would break an API served at
+        // a fixed hostname that also has subdomain resolution on, where every
+        // header-based request looks like a disagreement. Safe because the
+        // header grants nothing on its own - the JWT claim must still match.
         var options = Options.Create(SubdomainOptions());
         var sut = new CompositeTenantKeyResolver([
             new HeaderTenantKeyResolver(options),
             new SubdomainTenantKeyResolver(options),
-        ]);
+        ], options);
+
+        sut.TryResolve(Request("globex.saas.com", "acme"), out var key).Should().BeTrue();
+        key.Should().Be("acme");
+    }
+
+    [Fact]
+    public void Composite_Refuses_Disagreeing_Sources_When_Strictness_Is_Enabled()
+    {
+        var strict = SubdomainOptions();
+        strict.RejectAmbiguousTenantSources = true;
+        var options = Options.Create(strict);
+        var sut = new CompositeTenantKeyResolver([
+            new HeaderTenantKeyResolver(options),
+            new SubdomainTenantKeyResolver(options),
+        ], options);
 
         sut.TryResolve(Request("globex.saas.com", "acme"), out var key).Should().BeFalse();
         key.Should().BeEmpty();

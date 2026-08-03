@@ -1,4 +1,5 @@
 using Microsoft.AspNetCore.Http;
+using Microsoft.Extensions.Logging;
 using Microsoft.Extensions.Options;
 
 namespace BuildingBlocks.MultiTenancy;
@@ -89,21 +90,36 @@ public sealed class SubdomainTenantKeyResolver : ITenantKeyResolver
 }
 
 /// <summary>
-/// Tries each configured resolver in order (header first, then subdomain).
+/// Tries each configured resolver in order (header first, then subdomain) and
+/// returns the first successful match.
 ///
-/// If two resolvers both produce a key and they DISAGREE, resolution fails
-/// rather than silently preferring the header. Two sources naming different
-/// tenants in one request is either a misconfigured client or someone probing
-/// for a source-precedence bug; answering 400 makes the ambiguity visible
-/// instead of resolving it by accident of ordering.
+/// When two sources both resolve and DISAGREE, the first still wins, but the
+/// disagreement is logged: it is a misconfiguration worth seeing. Rejecting
+/// outright is available via MultiTenancyOptions.RejectAmbiguousTenantSources,
+/// and is off by default because it breaks a legitimate shape - an API served
+/// at a fixed hostname (api.saas.com) that also has subdomain resolution
+/// enabled, where every header-based request would be read as "api" disagreeing
+/// with the header and rejected.
+///
+/// Preferring the first source is safe here because the header alone never
+/// grants access: TenantResolverMiddleware still requires the JWT tenant claim
+/// to match whatever key was resolved, so a caller who names a tenant they hold
+/// no token for is rejected either way.
 /// </summary>
 public sealed class CompositeTenantKeyResolver : ITenantKeyResolver
 {
     private readonly IReadOnlyList<ITenantKeyResolver> _chain;
+    private readonly MultiTenancyOptions _options;
+    private readonly ILogger<CompositeTenantKeyResolver>? _logger;
 
-    public CompositeTenantKeyResolver(IEnumerable<ITenantKeyResolver> resolvers)
+    public CompositeTenantKeyResolver(
+        IEnumerable<ITenantKeyResolver> resolvers,
+        IOptions<MultiTenancyOptions>? options = null,
+        ILogger<CompositeTenantKeyResolver>? logger = null)
     {
         _chain = resolvers.ToList();
+        _options = options?.Value ?? new MultiTenancyOptions();
+        _logger = logger;
     }
 
     public bool TryResolve(HttpContext context, out string tenantKey)
@@ -120,8 +136,22 @@ public sealed class CompositeTenantKeyResolver : ITenantKeyResolver
             if (resolved is null)
             {
                 resolved = candidate;
+                continue;
             }
-            else if (!string.Equals(resolved, candidate, StringComparison.OrdinalIgnoreCase))
+
+            if (string.Equals(resolved, candidate, StringComparison.OrdinalIgnoreCase))
+            {
+                continue;
+            }
+
+            _logger?.LogWarning(
+                "Ambiguous tenant sources: using '{ResolvedTenantKey}' from the higher-precedence " +
+                "source; {Resolver} resolved '{IgnoredTenantKey}'.",
+                resolved,
+                resolver.GetType().Name,
+                candidate);
+
+            if (_options.RejectAmbiguousTenantSources)
             {
                 tenantKey = string.Empty;
                 return false;
