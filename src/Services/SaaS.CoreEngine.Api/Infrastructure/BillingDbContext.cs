@@ -70,8 +70,10 @@ public sealed class BillingDbContext : TenantDbContext
             invoice.HasKey(i => i.Id);
             invoice.Property(i => i.Number).HasMaxLength(64).IsRequired();
             invoice.HasIndex(i => i.Number).IsUnique();
-            // Serves both the per-month quota count and the default list ordering.
+            // IssueDate serves the default list ordering; CreatedAt serves the
+            // per-month quota count, which attributes usage by server clock.
             invoice.HasIndex(i => i.IssueDate);
+            invoice.HasIndex(i => i.CreatedAt);
             invoice.Property(i => i.Status).HasConversion<string>().HasMaxLength(32);
             invoice.Property(i => i.Currency).HasMaxLength(3).IsRequired();
             invoice.Property(i => i.Subtotal).HasColumnType("numeric(18,2)");

@@ -135,6 +135,8 @@ namespace SaaS.CoreEngine.Api.Infrastructure.Migrations
 
                     b.HasKey("Id");
 
+                    b.HasIndex("CreatedAt");
+
                     b.HasIndex("CustomerId");
 
                     b.HasIndex("IssueDate");

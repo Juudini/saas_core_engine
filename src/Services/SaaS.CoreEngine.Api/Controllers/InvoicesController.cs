@@ -86,8 +86,10 @@ public sealed class InvoicesController : ControllerBase
         // Quota is counted over the CURRENT calendar month on the server clock,
         // not the client-supplied IssueDate: attributing usage to a date the
         // caller chooses let anyone backdate their way past the plan limit.
-        var today = DateOnly.FromDateTime(_timeProvider.GetUtcNow().UtcDateTime);
-        var monthStart = new DateOnly(today.Year, today.Month, 1);
+        // CreatedAt is timestamptz, so both bounds are DateTimeOffset - Npgsql
+        // refuses to compare it against a DateTime of Unspecified kind.
+        var utcNow = _timeProvider.GetUtcNow();
+        var monthStart = new DateTimeOffset(utcNow.Year, utcNow.Month, 1, 0, 0, 0, TimeSpan.Zero);
         var monthEnd = monthStart.AddMonths(1);
 
         // Serializable + a row-level count makes the check-then-insert atomic:
@@ -96,8 +98,7 @@ public sealed class InvoicesController : ControllerBase
             System.Data.IsolationLevel.Serializable, cancellationToken);
 
         var issuedThisMonth = await _db.Invoices
-            .CountAsync(i => i.CreatedAt >= monthStart.ToDateTime(TimeOnly.MinValue)
-                          && i.CreatedAt < monthEnd.ToDateTime(TimeOnly.MinValue), cancellationToken);
+            .CountAsync(i => i.CreatedAt >= monthStart && i.CreatedAt < monthEnd, cancellationToken);
 
         _featureFlags.EnsureWithinQuota(InvoicesPerMonthQuotaKey, issuedThisMonth);
 
